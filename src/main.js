@@ -84,6 +84,10 @@ async function openSettings() {
         <input id="latestOnlyChk" type="checkbox" checked />
         <span>Latest version only (recommended)</span>
       </label>
+      <label class="check-row">
+        <input id="currentOsOnlyChk" type="checkbox" checked />
+        <span>Current OS only (faster)</span>
+      </label>
       <button id="exportMirrorBtn" class="btn btn-primary">Export mirror</button>
       <div id="mirrorProgressWrap" class="progress-wrap" hidden>
         <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
@@ -96,7 +100,10 @@ async function openSettings() {
   const sourceInput = modalEl.querySelector("#sourceInput");
   const mirrorDirInput = modalEl.querySelector("#mirrorDirInput");
   const latestOnlyChk = modalEl.querySelector("#latestOnlyChk");
+  const currentOsOnlyChk = modalEl.querySelector("#currentOsOnlyChk");
   const mirrorStatus = modalEl.querySelector("#mirrorStatus");
+  const mirrorProgressWrap = modalEl.querySelector("#mirrorProgressWrap");
+  const mirrorProgressFill = modalEl.querySelector("#mirrorProgressFill");
   const saveBtn = modalEl.querySelector("#saveSourceBtn");
   const resetBtn = modalEl.querySelector("#resetSourceBtn");
   const exportBtn = modalEl.querySelector("#exportMirrorBtn");
@@ -121,16 +128,25 @@ async function openSettings() {
       mirrorStatus.textContent = "Enter a destination folder path.";
       return;
     }
-    mirrorStatus.textContent = "Exporting mirror...";
+    mirrorProgressWrap.hidden = false;
+    mirrorProgressFill.style.width = "0%";
+    mirrorStatus.textContent = "Starting export...";
     await runAction("Exporting offline mirror...", exportBtn, async () => {
-      const rep = await invoke("export_mirror", {
-        destDir,
-        latestOnly: latestOnlyChk.checked,
-      });
-      const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
-      const msg = `Exported ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
-      mirrorStatus.textContent = msg;
-      setStatus(msg);
+      try {
+        const rep = await invoke("export_mirror", {
+          destDir,
+          latestOnly: latestOnlyChk.checked,
+          currentOsOnly: currentOsOnlyChk.checked,
+        });
+        mirrorProgressFill.style.width = "100%";
+        const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
+        const msg = `Done: ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
+        mirrorStatus.textContent = msg;
+        setStatus(msg);
+      } catch (err) {
+        mirrorStatus.textContent = `Error: ${err}`;
+        throw err;
+      }
     });
   };
 

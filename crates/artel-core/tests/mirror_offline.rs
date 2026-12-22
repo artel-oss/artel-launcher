@@ -52,7 +52,7 @@ fn offline_mirror_export_load_and_install_verifies_sha256() {
 
     let core = LauncherCore::new(client_dir.clone());
     let report = rt
-        .block_on(core.export_mirror(&upstream, &mirror_dir, true, |_, _, _| {}))
+        .block_on(core.export_mirror(&upstream, &mirror_dir, true, false, |_, _, _| {}))
         .unwrap();
     assert_eq!(report.apps_exported, 1);
     assert_eq!(report.artifacts_exported, 1);
