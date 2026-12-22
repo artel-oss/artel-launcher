@@ -359,7 +359,13 @@ impl LauncherCore {
             #[cfg(unix)]
             let _ = _proc.kill_with(sysinfo::Signal::Term);
             #[cfg(windows)]
-            let _ = Command::new("taskkill").args(["/PID", &pid.to_string()]).status();
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string()])
+                    .creation_flags(0x08000000)
+                    .status();
+            }
 
             let deadline = std::time::Instant::now() + timeout;
             while std::time::Instant::now() < deadline {

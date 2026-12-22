@@ -12,6 +12,7 @@ let dashboard = null;
 let currentTab = "all";
 let query = "";
 const downloadProgress = new Map();
+const activeInstalls = new Set();
 
 function attachProgressListener() {
   const listen = window.__TAURI__?.event?.listen;
@@ -26,6 +27,24 @@ function attachProgressListener() {
     const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
     setStatus(`Downloading ${p.app_id}: ${mbDone} / ${mbTotal} MB (${pct}%)`);
   });
+}
+
+async function performInstall(app, version, btn) {
+  if (activeInstalls.has(app.id)) return;
+  activeInstalls.add(app.id);
+  const verObj = app.versions.find((v) => v.version === version);
+  const estTotal = verObj?.artifacts?.find((a) => a.os === "windows" && a.arch === "x64")?.size || 0;
+  downloadProgress.set(app.id, { app_id: app.id, downloaded: 0, total: estTotal });
+  render();
+  try {
+    await runAction(`Installing ${app.name} ${version}...`, btn, async () => {
+      await invoke("install_app", { app, version });
+    });
+  } finally {
+    activeInstalls.delete(app.id);
+    downloadProgress.delete(app.id);
+    await loadDashboard();
+  }
 }
 
 function updateCardProgress(appId, p) {
@@ -162,15 +181,12 @@ function render() {
 
     const actions = card.querySelector(".actions");
     actions.onclick = (e) => e.stopPropagation();
+    const isBusy = activeInstalls.has(app.id);
     if (!inst) {
-      const b = button("Install", "btn btn-primary", async () => {
-        await runAction(`Installing ${app.name} ${latest.version}...`, b, async () => {
-          await invoke("install_app", { app, version: latest.version });
-          downloadProgress.delete(app.id);
-          await loadDashboard();
-        });
-        downloadProgress.delete(app.id);
+      const b = button(isBusy ? "Installing..." : "Install", "btn btn-primary", async () => {
+        await performInstall(app, latest.version, b);
       });
+      b.disabled = isBusy;
       actions.appendChild(b);
     } else {
       if (isRunning) {
@@ -204,14 +220,10 @@ function render() {
         actions.appendChild(openBtn);
       }
       if (hasUpdate) {
-        const updBtn = button(`Update ${latest.version}`, "btn", async () => {
-          await runAction(`Updating ${app.name} to ${latest.version}...`, updBtn, async () => {
-            await invoke("install_app", { app, version: latest.version });
-            downloadProgress.delete(app.id);
-            await loadDashboard();
-          });
-          downloadProgress.delete(app.id);
+        const updBtn = button(isBusy ? "Updating..." : `Update ${latest.version}`, "btn", async () => {
+          await performInstall(app, latest.version, updBtn);
         });
+        updBtn.disabled = isBusy;
         actions.appendChild(updBtn);
       }
     }
@@ -222,6 +234,9 @@ function render() {
       openDetails(app, inst);
     };
     gridEl.appendChild(card);
+    if (downloadProgress.has(app.id)) {
+      updateCardProgress(app.id, downloadProgress.get(app.id));
+    }
   }
 }
 
@@ -263,14 +278,16 @@ function openDetails(app, inst, activeTab = "overview") {
       </div>
       <div id="modalBody" class="modal-body"></div>
       <div class="modal-footer">
-        <a class="btn btn-sm btn-link" href="${escapeHtml(repoUrl)}" target="_blank" rel="noreferrer">Source code</a>
-        <a class="btn btn-sm btn-link" href="${escapeHtml(releasesUrl)}" target="_blank" rel="noreferrer">All releases</a>
+        <button id="srcLinkBtn" class="btn btn-sm">Source code</button>
+        <button id="relLinkBtn" class="btn btn-sm">All releases</button>
         <span class="spacer"></span>
         <span class="status-text">${escapeHtml(app.repo)}</span>
       </div>
     `;
 
     modalEl.querySelector("#modalClose").onclick = () => modalEl.close();
+    modalEl.querySelector("#srcLinkBtn").onclick = () => invoke("open_url", { url: repoUrl });
+    modalEl.querySelector("#relLinkBtn").onclick = () => invoke("open_url", { url: releasesUrl });
     modalEl.querySelectorAll("[data-mtab]").forEach((t) => {
       t.onclick = () => {
         activeTab = t.dataset.mtab;
@@ -279,14 +296,13 @@ function openDetails(app, inst, activeTab = "overview") {
     });
 
     const headPrimary = modalEl.querySelector("#headPrimary");
+    const isBusy = activeInstalls.has(app.id);
     if (!inst) {
-      const btn = button(`Install ${selected?.version || ""}`, "btn btn-primary btn-sm", async () => {
-        await runAction(`Installing ${app.name} ${selected.version}...`, btn, async () => {
-          await invoke("install_app", { app, version: selected.version });
-          modalEl.close();
-          await loadDashboard();
-        });
+      const btn = button(isBusy ? "Installing..." : `Install ${selected?.version || ""}`, "btn btn-primary btn-sm", async () => {
+        modalEl.close();
+        await performInstall(app, selected.version, btn);
       });
+      btn.disabled = isBusy;
       headPrimary.appendChild(btn);
     } else {
       if (isRunning) {
@@ -322,13 +338,11 @@ function openDetails(app, inst, activeTab = "overview") {
         headPrimary.appendChild(openBtn);
       }
       if (hasUpdate) {
-        const updBtn = button(`Update to ${latest.version}`, "btn btn-sm", async () => {
-          await runAction(`Updating ${app.name} to ${latest.version}...`, updBtn, async () => {
-            await invoke("install_app", { app, version: latest.version });
-            modalEl.close();
-            await loadDashboard();
-          });
+        const updBtn = button(isBusy ? "Updating..." : `Update to ${latest.version}`, "btn btn-sm", async () => {
+          modalEl.close();
+          await performInstall(app, latest.version, updBtn);
         });
+        updBtn.disabled = isBusy;
         headPrimary.appendChild(updBtn);
       }
     }

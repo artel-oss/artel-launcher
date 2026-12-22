@@ -84,10 +84,14 @@ fn open_url(url: String) -> Result<(), String> {
         return Err("Only http/https URLs are allowed".to_string());
     }
     #[cfg(windows)]
-    Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
     #[cfg(target_os = "macos")]
     Command::new("open")
         .arg(&url)
