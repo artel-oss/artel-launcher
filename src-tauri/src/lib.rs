@@ -1,7 +1,8 @@
 use artel_core::{default_data_dir, AppEntry, InstalledApp, LauncherCore, LauncherState, Registry};
 use serde::Serialize;
+use std::process::Command;
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
@@ -46,17 +47,58 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
     })
 }
 
+#[derive(Clone, Serialize)]
+struct DownloadProgress {
+    app_id: String,
+    downloaded: u64,
+    total: u64,
+}
+
 #[tauri::command]
 async fn install_app(
+    handle: AppHandle,
     app_state: State<'_, AppState>,
     app: AppEntry,
     version: String,
 ) -> Result<InstalledApp, String> {
+    let app_id = app.id.clone();
     app_state
         .core
-        .install_version(&app, &version)
+        .install_version_with_progress(&app, &version, move |downloaded, total| {
+            let _ = handle.emit(
+                "download-progress",
+                DownloadProgress {
+                    app_id: app_id.clone(),
+                    downloaded,
+                    total,
+                },
+            );
+        })
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Only http/https URLs are allowed".to_string());
+    }
+    #[cfg(windows)]
+    Command::new("cmd")
+        .args(["/C", "start", "", &url])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    Command::new("open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Command::new("xdg-open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -64,11 +106,33 @@ fn launch_app(
     app_state: State<'_, AppState>,
     app_id: String,
     default_args: Vec<String>,
+    health_url: Option<String>,
 ) -> Result<u32, String> {
-    app_state
+    let pid = app_state
         .core
         .launch_app(&app_id, &default_args)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if let Some(url) = health_url {
+        std::thread::spawn(move || {
+            let addr = url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            for _ in 0..40 {
+                if std::net::TcpStream::connect(&addr).is_ok() {
+                    let _ = open_url(url);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+    }
+
+    Ok(pid)
 }
 
 #[tauri::command]
@@ -112,6 +176,7 @@ pub fn run() {
             load_dashboard,
             install_app,
             launch_app,
+            open_url,
             stop_app,
             uninstall_app,
             set_launch_args

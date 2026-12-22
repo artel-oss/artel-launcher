@@ -225,6 +225,19 @@ impl LauncherCore {
     /// `apps/<id>/<version>/`, copies `preserve_files` from previous version, and
     /// updates `current_version` without overwriting a running binary.
     pub async fn install_version(&self, app: &AppEntry, version_str: &str) -> Result<InstalledApp> {
+        self.install_version_with_progress(app, version_str, |_, _| {})
+            .await
+    }
+
+    pub async fn install_version_with_progress<F>(
+        &self,
+        app: &AppEntry,
+        version_str: &str,
+        mut on_progress: F,
+    ) -> Result<InstalledApp>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
         let version = app
             .versions
             .iter()
@@ -236,7 +249,8 @@ impl LauncherCore {
         fs::create_dir_all(&staging)?;
 
         let archive_path = staging.join(format!("{}-{}.download", app.id, version.version));
-        self.download_file(&artifact.url, &archive_path).await?;
+        self.download_file(&artifact.url, &archive_path, artifact.size, &mut on_progress)
+            .await?;
 
         if let Some(expected) = &artifact.sha256 {
             let actual = sha256_file(&archive_path)?;
@@ -398,14 +412,33 @@ impl LauncherCore {
         Ok(())
     }
 
-    async fn download_file(&self, url: &str, dest: &Path) -> Result<()> {
+    async fn download_file<F>(
+        &self,
+        url: &str,
+        dest: &Path,
+        fallback_total: u64,
+        on_progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
         use tokio::io::AsyncWriteExt;
         let mut resp = self.http.get(url).send().await?.error_for_status()?;
+        let total = resp.content_length().unwrap_or(fallback_total);
+        let mut downloaded: u64 = 0;
+        let mut last_reported: u64 = 0;
+        on_progress(0, total);
         let mut file = tokio::fs::File::create(dest).await?;
         while let Some(chunk) = resp.chunk().await? {
             file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            if downloaded - last_reported >= 256 * 1024 || (total > 0 && downloaded >= total) {
+                last_reported = downloaded;
+                on_progress(downloaded, total);
+            }
         }
         file.flush().await?;
+        on_progress(downloaded, total);
         Ok(())
     }
 }

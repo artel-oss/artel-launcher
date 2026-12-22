@@ -11,6 +11,33 @@ const invoke = (...args) => {
 let dashboard = null;
 let currentTab = "all";
 let query = "";
+const downloadProgress = new Map();
+
+function attachProgressListener() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return;
+  listen("download-progress", (event) => {
+    const p = event.payload;
+    if (!p?.app_id) return;
+    downloadProgress.set(p.app_id, p);
+    updateCardProgress(p.app_id, p);
+    const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
+    const mbDone = (p.downloaded / (1024 * 1024)).toFixed(1);
+    const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
+    setStatus(`Downloading ${p.app_id}: ${mbDone} / ${mbTotal} MB (${pct}%)`);
+  });
+}
+
+function updateCardProgress(appId, p) {
+  const wrap = document.querySelector(`[data-progress="${appId}"]`);
+  if (!wrap) return;
+  wrap.hidden = false;
+  const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
+  wrap.querySelector(".progress-fill").style.width = `${pct}%`;
+  const mbDone = (p.downloaded / (1024 * 1024)).toFixed(1);
+  const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
+  wrap.querySelector(".progress-label").textContent = `${mbDone} / ${mbTotal} MB (${pct}%)`;
+}
 
 const gridEl = document.getElementById("grid");
 const statusEl = document.getElementById("statusBar");
@@ -126,6 +153,10 @@ function render() {
         <span>${inst ? `Installed: ${escapeHtml(inst.current_version)}` : `Available: ${escapeHtml(latest?.version || "-")}`}${size ? ` · ${size}` : ""}</span>
         <span>${isRunning ? '<span class="badge-run">Running</span>' : escapeHtml(app.runtime)}</span>
       </div>
+      <div class="progress-wrap" data-progress="${escapeHtml(app.id)}" ${downloadProgress.has(app.id) ? "" : "hidden"}>
+        <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
+        <span class="progress-label">0 MB</span>
+      </div>
       <div class="actions"></div>
     `;
 
@@ -135,12 +166,23 @@ function render() {
       const b = button("Install", "btn btn-primary", async () => {
         await runAction(`Installing ${app.name} ${latest.version}...`, b, async () => {
           await invoke("install_app", { app, version: latest.version });
+          downloadProgress.delete(app.id);
           await loadDashboard();
         });
+        downloadProgress.delete(app.id);
       });
       actions.appendChild(b);
     } else {
       if (isRunning) {
+        if (app.health_url) {
+          const uiBtn = button("Open UI", "btn btn-primary", async () => {
+            await runAction(`Opening ${app.health_url}...`, uiBtn, async () => {
+              await invoke("open_url", { url: app.health_url });
+              setStatus(`Opened ${app.health_url}`);
+            });
+          });
+          actions.appendChild(uiBtn);
+        }
         const stopBtn = button("Stop", "btn btn-danger", async () => {
           await runAction(`Stopping ${app.name}...`, stopBtn, async () => {
             await invoke("stop_app", { appId: app.id });
@@ -151,7 +193,11 @@ function render() {
       } else {
         const openBtn = button("Open", "btn btn-primary", async () => {
           await runAction(`Starting ${app.name}...`, openBtn, async () => {
-            await invoke("launch_app", { appId: app.id, defaultArgs: app.default_args || [] });
+            await invoke("launch_app", {
+              appId: app.id,
+              defaultArgs: app.default_args || [],
+              healthUrl: app.health_url || null,
+            });
             await loadDashboard();
           });
         });
@@ -161,8 +207,10 @@ function render() {
         const updBtn = button(`Update ${latest.version}`, "btn", async () => {
           await runAction(`Updating ${app.name} to ${latest.version}...`, updBtn, async () => {
             await invoke("install_app", { app, version: latest.version });
+            downloadProgress.delete(app.id);
             await loadDashboard();
           });
+          downloadProgress.delete(app.id);
         });
         actions.appendChild(updBtn);
       }
@@ -242,6 +290,15 @@ function openDetails(app, inst, activeTab = "overview") {
       headPrimary.appendChild(btn);
     } else {
       if (isRunning) {
+        if (app.health_url) {
+          const uiBtn = button("Open UI", "btn btn-primary btn-sm", async () => {
+            await runAction(`Opening ${app.health_url}...`, uiBtn, async () => {
+              await invoke("open_url", { url: app.health_url });
+              setStatus(`Opened ${app.health_url}`);
+            });
+          });
+          headPrimary.appendChild(uiBtn);
+        }
         const stopBtn = button("Stop", "btn btn-danger btn-sm", async () => {
           await runAction(`Stopping ${app.name}...`, stopBtn, async () => {
             await invoke("stop_app", { appId: app.id });
@@ -253,7 +310,11 @@ function openDetails(app, inst, activeTab = "overview") {
       } else {
         const openBtn = button("Open", "btn btn-primary btn-sm", async () => {
           await runAction(`Starting ${app.name}...`, openBtn, async () => {
-            await invoke("launch_app", { appId: app.id, defaultArgs: app.default_args || [] });
+            await invoke("launch_app", {
+              appId: app.id,
+              defaultArgs: app.default_args || [],
+              healthUrl: app.health_url || null,
+            });
             modalEl.close();
             await loadDashboard();
           });
@@ -296,7 +357,7 @@ function openDetails(app, inst, activeTab = "overview") {
                   ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`).join("")}
                 </select>
               </div>
-              <button id="installVerBtn" class="btn btn-primary">Install ${escapeHtml(selected?.version || "")}</button>
+              ${app.health_url ? `<div class="kv-row"><span class="kv-key">Web UI</span><span class="kv-val">${escapeHtml(app.health_url)}</span></div>` : ""}
             </div>
           </div>
         </div>
@@ -304,14 +365,6 @@ function openDetails(app, inst, activeTab = "overview") {
       body.querySelector("#verSelect").onchange = (e) => {
         selectedVer = e.target.value;
         draw();
-      };
-      const installVerBtn = body.querySelector("#installVerBtn");
-      installVerBtn.onclick = async () => {
-        await runAction(`Installing ${app.name} ${selectedVer}...`, installVerBtn, async () => {
-          await invoke("install_app", { app, version: selectedVer });
-          modalEl.close();
-          await loadDashboard();
-        });
       };
     } else if (activeTab === "notes") {
       body.innerHTML = `
@@ -367,6 +420,14 @@ function renderMarkdown(md) {
   const lines = String(md).replace(/\r\n/g, "\n").split("\n");
   const out = [];
   let inList = false;
+  let para = [];
+
+  const flushPara = () => {
+    if (para.length > 0) {
+      out.push(`<p>${inline(para.join(" "))}</p>`);
+      para = [];
+    }
+  };
 
   const closeList = () => {
     if (inList) {
@@ -383,26 +444,34 @@ function renderMarkdown(md) {
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) {
+      flushPara();
       closeList();
       continue;
     }
     if (line.startsWith("### ")) {
+      flushPara();
       closeList();
       out.push(`<h4>${inline(line.slice(4))}</h4>`);
     } else if (line.startsWith("## ") || line.startsWith("# ")) {
+      flushPara();
       closeList();
       out.push(`<h3>${inline(line.replace(/^#{1,2}\s+/, ""))}</h3>`);
     } else if (line.startsWith("- ") || line.startsWith("* ")) {
+      flushPara();
       if (!inList) {
         out.push("<ul>");
         inList = true;
       }
       out.push(`<li>${inline(line.slice(2))}</li>`);
+    } else if (inList) {
+      // Continuation line inside list item
+      const last = out.pop();
+      out.push(last.replace(/<\/li>$/, ` ${inline(line)}</li>`));
     } else {
-      closeList();
-      out.push(`<p>${inline(line)}</p>`);
+      para.push(line);
     }
   }
+  flushPara();
   closeList();
   return out.join("");
 }
@@ -419,4 +488,5 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+attachProgressListener();
 loadDashboard();
