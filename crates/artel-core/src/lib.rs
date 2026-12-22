@@ -102,6 +102,36 @@ pub enum ArtifactType {
     Jar,
 }
 
+pub const DEFAULT_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
+pub const DEFAULT_LAUNCHER_UPDATE_URL: &str =
+    "https://github.com/artel-oss/artel-launcher/releases/latest/download/latest.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    pub registry_source: String,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            registry_source: DEFAULT_REGISTRY_URL.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorReport {
+    pub apps_exported: usize,
+    pub artifacts_exported: usize,
+    pub launcher_exported: bool,
+    pub manifest_path: String,
+}
+
+pub fn is_http_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LauncherState {
     pub apps: BTreeMap<String, InstalledApp>,
@@ -171,6 +201,31 @@ impl LauncherCore {
         Self { data_dir, http }
     }
 
+    pub fn config_path(&self) -> PathBuf {
+        self.data_dir.join("config.json")
+    }
+
+    pub fn registry_cache_path(&self) -> PathBuf {
+        self.data_dir.join("registry.cache.json")
+    }
+
+    pub fn load_config(&self) -> Result<LauncherConfig> {
+        let path = self.config_path();
+        if !path.exists() {
+            return Ok(LauncherConfig::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save_config(&self, config: &LauncherConfig) -> Result<()> {
+        fs::create_dir_all(&self.data_dir)?;
+        let tmp = self.data_dir.join("config.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
+        fs::rename(tmp, self.config_path())?;
+        Ok(())
+    }
+
     pub fn state_path(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }
@@ -212,6 +267,227 @@ impl LauncherCore {
     pub fn load_registry_file(&self, path: &Path) -> Result<Registry> {
         let raw = fs::read_to_string(path)?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Loads registry from HTTP(S) URL (updating `registry.cache.json`) or from
+    /// a local directory / SMB share / file path (resolving relative artifact paths).
+    pub async fn load_registry_from_source(&self, source: &str) -> Result<(Registry, String)> {
+        let trimmed = source.trim();
+        if is_http_url(trimmed) {
+            match self.fetch_registry(trimmed).await {
+                Ok(reg) => {
+                    let _ = fs::create_dir_all(&self.data_dir);
+                    let tmp = self.data_dir.join("registry.cache.json.tmp");
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
+                        if fs::write(&tmp, bytes).is_ok() {
+                            let _ = fs::rename(tmp, self.registry_cache_path());
+                        }
+                    }
+                    Ok((reg, "remote".to_string()))
+                }
+                Err(err) => {
+                    let cache = self.registry_cache_path();
+                    if cache.exists() {
+                        let reg = self.load_registry_file(&cache)?;
+                        Ok((reg, "cache".to_string()))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        } else {
+            let clean = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
+            let raw_path = PathBuf::from(clean);
+            let (base_dir, reg_path) = if raw_path.is_dir() {
+                (raw_path.clone(), raw_path.join("registry.json"))
+            } else {
+                let parent = raw_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                (parent, raw_path)
+            };
+            let mut reg = self.load_registry_file(&reg_path)?;
+            for app in &mut reg.apps {
+                for ver in &mut app.versions {
+                    for art in &mut ver.artifacts {
+                        if !is_http_url(&art.url) && !Path::new(&art.url).is_absolute() {
+                            art.url = base_dir.join(&art.url).to_string_lossy().to_string();
+                        }
+                    }
+                }
+            }
+            Ok((reg, "local-mirror".to_string()))
+        }
+    }
+
+    /// Downloads (or copies) selected registry artifacts into `<dest_dir>/artifacts/...`,
+    /// computes SHA-256 digests, and atomically writes `<dest_dir>/registry.json`.
+    pub async fn export_mirror<F>(
+        &self,
+        registry: &Registry,
+        dest_dir: &Path,
+        latest_only: bool,
+        mut on_progress: F,
+    ) -> Result<MirrorReport>
+    where
+        F: FnMut(String, u64, u64) + Send,
+    {
+        let staging_root = dest_dir.join(".staging");
+        fs::create_dir_all(&staging_root)?;
+
+        let mut mirrored_apps = Vec::new();
+        let mut artifacts_exported = 0usize;
+
+        for app in &registry.apps {
+            let mut mirrored_versions = Vec::new();
+            let iter = if latest_only {
+                app.versions.iter().take(1)
+            } else {
+                app.versions.iter().take(app.versions.len())
+            };
+
+            for ver in iter {
+                let mut mirrored_artifacts = Vec::new();
+                for art in &ver.artifacts {
+                    let filename = artifact_filename(&art.url, &app.id, &ver.version, &art.kind);
+                    let rel_path = format!("artifacts/{}/{}/{}", app.id, ver.version, filename);
+                    let final_path = dest_dir.join(&rel_path);
+                    let stage_path = staging_root.join(format!("{}-{}-{}", app.id, ver.version, filename));
+
+                    let size_now = if final_path.exists() {
+                        fs::metadata(&final_path)?.len()
+                    } else {
+                        let label = format!("{} {}", app.id, ver.version);
+                        self.download_file(&art.url, &stage_path, art.size, &mut |done, total| {
+                            on_progress(label.clone(), done, total);
+                        })
+                        .await?;
+                        if let Some(parent) = final_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        if final_path.exists() {
+                            let _ = fs::remove_file(&final_path);
+                        }
+                        fs::rename(&stage_path, &final_path)?;
+                        fs::metadata(&final_path)?.len()
+                    };
+
+                    let sha256 = sha256_file(&final_path)?;
+                    artifacts_exported += 1;
+                    mirrored_artifacts.push(Artifact {
+                        os: art.os.clone(),
+                        arch: art.arch.clone(),
+                        kind: art.kind.clone(),
+                        url: rel_path.replace('\\', "/"),
+                        sha256: Some(sha256),
+                        size: size_now,
+                        entry: art.entry.clone(),
+                    });
+                }
+                mirrored_versions.push(VersionEntry {
+                    version: ver.version.clone(),
+                    released_at: ver.released_at.clone(),
+                    notes: ver.notes.clone(),
+                    artifacts: mirrored_artifacts,
+                });
+            }
+
+            mirrored_apps.push(AppEntry {
+                id: app.id.clone(),
+                name: app.name.clone(),
+                tagline: app.tagline.clone(),
+                repo: app.repo.clone(),
+                runtime: app.runtime.clone(),
+                preserve_files: app.preserve_files.clone(),
+                default_args: app.default_args.clone(),
+                health_url: app.health_url.clone(),
+                versions: mirrored_versions,
+            });
+        }
+
+        let launcher_exported = self
+            .export_launcher_mirror(DEFAULT_LAUNCHER_UPDATE_URL, dest_dir, &mut on_progress)
+            .await
+            .unwrap_or(false);
+
+        let _ = fs::remove_dir_all(&staging_root);
+
+        let mirrored_registry = Registry {
+            schema_version: registry.schema_version,
+            generated_at: registry.generated_at.clone(),
+            apps: mirrored_apps,
+        };
+        let manifest_path = dest_dir.join("registry.json");
+        let tmp_manifest = dest_dir.join("registry.json.tmp");
+        fs::write(&tmp_manifest, serde_json::to_vec_pretty(&mirrored_registry)?)?;
+        fs::rename(tmp_manifest, &manifest_path)?;
+
+        Ok(MirrorReport {
+            apps_exported: mirrored_registry.apps.len(),
+            artifacts_exported,
+            launcher_exported,
+            manifest_path: manifest_path.to_string_lossy().to_string(),
+        })
+    }
+
+    /// Mirrors Tauri updater `latest.json` and signed installer payloads into `<dest_dir>/launcher/`.
+    /// Preserves cryptographic signatures byte-for-byte.
+    pub async fn export_launcher_mirror<F>(
+        &self,
+        latest_json_url: &str,
+        dest_dir: &Path,
+        on_progress: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(String, u64, u64) + Send,
+    {
+        let mut json: serde_json::Value = self
+            .http
+            .get(latest_json_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let launcher_dir = dest_dir.join("launcher");
+        let staging_dir = dest_dir.join(".staging");
+        fs::create_dir_all(&launcher_dir)?;
+        fs::create_dir_all(&staging_dir)?;
+
+        let mut downloaded_any = false;
+        if let Some(platforms) = json.get_mut("platforms").and_then(|v| v.as_object_mut()) {
+            for (platform_key, entry) in platforms.iter_mut() {
+                let Some(url_str) = entry.get("url").and_then(|v| v.as_str()).map(String::from)
+                else {
+                    continue;
+                };
+                let filename = url_str
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(platform_key.as_str())
+                    .to_string();
+                let final_path = launcher_dir.join(&filename);
+                if !final_path.exists() {
+                    let stage_path = staging_dir.join(format!("launcher-{filename}"));
+                    let label = format!("launcher {platform_key}");
+                    self.download_file(&url_str, &stage_path, 0, &mut |done, total| {
+                        on_progress(label.clone(), done, total);
+                    })
+                    .await?;
+                    fs::rename(&stage_path, &final_path)?;
+                }
+                entry["url"] = serde_json::Value::String(format!("launcher/{filename}"));
+                downloaded_any = true;
+            }
+        }
+
+        if downloaded_any {
+            let out_path = launcher_dir.join("latest.json");
+            let tmp = launcher_dir.join("latest.json.tmp");
+            fs::write(&tmp, serde_json::to_vec_pretty(&json)?)?;
+            fs::rename(tmp, out_path)?;
+        }
+        Ok(downloaded_any)
     }
 
     pub fn is_pid_running(pid: u32) -> bool {
@@ -461,6 +737,14 @@ impl LauncherCore {
     where
         F: FnMut(u64, u64) + Send,
     {
+        if !is_http_url(url) {
+            let src = PathBuf::from(url);
+            let total = fs::metadata(&src)?.len();
+            on_progress(0, total);
+            fs::copy(&src, dest)?;
+            on_progress(total, total);
+            return Ok(());
+        }
         use tokio::io::AsyncWriteExt;
         let mut resp = self.http.get(url).send().await?.error_for_status()?;
         let total = resp.content_length().unwrap_or(fallback_total);
@@ -535,6 +819,21 @@ fn copy_preserved_files(from: &Path, to: &Path, files: &[String]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn artifact_filename(url: &str, app_id: &str, version: &str, kind: &ArtifactType) -> String {
+    if let Some(name) = url.rsplit(['/', '\\']).next() {
+        if !name.is_empty() && name.contains('.') {
+            return name.to_string();
+        }
+    }
+    let ext = match kind {
+        ArtifactType::Zip => "zip",
+        ArtifactType::TarGz => "tar.gz",
+        ArtifactType::Jar => "jar",
+        ArtifactType::Binary => "bin",
+    };
+    format!("{app_id}-{version}.{ext}")
 }
 
 fn split_args(input: &str) -> Vec<String> {

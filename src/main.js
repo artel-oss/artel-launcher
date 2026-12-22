@@ -27,6 +27,114 @@ function attachProgressListener() {
     const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
     setStatus(`Downloading ${p.app_id}: ${mbDone} / ${mbTotal} MB (${pct}%)`);
   });
+  listen("mirror-progress", (event) => {
+    const p = event.payload;
+    if (!p?.label) return;
+    const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
+    const mbDone = (p.downloaded / (1024 * 1024)).toFixed(1);
+    const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
+    const text = `Mirroring ${p.label}: ${mbDone} / ${mbTotal} MB (${pct}%)`;
+    setStatus(text);
+    const modalStatus = document.getElementById("mirrorStatus");
+    if (modalStatus) modalStatus.textContent = text;
+    const modalFill = document.getElementById("mirrorProgressFill");
+    const modalWrap = document.getElementById("mirrorProgressWrap");
+    if (modalWrap && modalFill) {
+      modalWrap.hidden = false;
+      modalFill.style.width = `${pct}%`;
+    }
+  });
+}
+
+async function openSettings() {
+  let currentSource = dashboard?.registry_source || "";
+  try {
+    const cfg = await invoke("get_config");
+    currentSource = cfg.registry_source || currentSource;
+  } catch (_) {}
+
+  modalEl.innerHTML = `
+    <div class="modal-header">
+      <div class="modal-head-left">
+        <h2>Settings · Sources</h2>
+        <p class="modal-sub">Custom registry URL or offline local/SMB mirror folder</p>
+      </div>
+      <div class="modal-head-actions">
+        <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <label class="form-label">
+        <span>Registry source (HTTPS URL or folder path)</span>
+        <input id="sourceInput" value="${escapeHtml(currentSource)}" placeholder="https://... or \\\\server\\share\\artel or D:\\artel-mirror" />
+      </label>
+      <p class="hint">Supports remote HTTP(S) feeds (GitHub / Nexus / Nginx) and local or SMB folders containing <code>registry.json</code> + <code>artifacts/</code>.</p>
+      <div class="actions">
+        <button id="saveSourceBtn" class="btn btn-primary">Save & Reload</button>
+        <button id="resetSourceBtn" class="btn">Reset to default</button>
+      </div>
+      <hr class="divider" />
+      <h3 class="section-title" style="margin:0">Export Offline Mirror</h3>
+      <p class="hint">Downloads artifacts from the current source into a folder, calculates SHA-256 checksums, and writes a self-contained <code>registry.json</code> for air-gapped networks.</p>
+      <label class="form-label">
+        <span>Destination folder</span>
+        <input id="mirrorDirInput" placeholder="D:\\artel-mirror" />
+      </label>
+      <label class="check-row">
+        <input id="latestOnlyChk" type="checkbox" checked />
+        <span>Latest version only (recommended)</span>
+      </label>
+      <button id="exportMirrorBtn" class="btn btn-primary">Export mirror</button>
+      <div id="mirrorProgressWrap" class="progress-wrap" hidden>
+        <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
+      </div>
+      <div id="mirrorStatus" class="hint"></div>
+    </div>
+  `;
+
+  modalEl.querySelector("#modalClose").onclick = () => modalEl.close();
+  const sourceInput = modalEl.querySelector("#sourceInput");
+  const mirrorDirInput = modalEl.querySelector("#mirrorDirInput");
+  const latestOnlyChk = modalEl.querySelector("#latestOnlyChk");
+  const mirrorStatus = modalEl.querySelector("#mirrorStatus");
+  const saveBtn = modalEl.querySelector("#saveSourceBtn");
+  const resetBtn = modalEl.querySelector("#resetSourceBtn");
+  const exportBtn = modalEl.querySelector("#exportMirrorBtn");
+
+  saveBtn.onclick = async () => {
+    await runAction("Saving registry source...", saveBtn, async () => {
+      await invoke("set_registry_source", { source: sourceInput.value });
+      modalEl.close();
+      await loadDashboard();
+    });
+  };
+  resetBtn.onclick = async () => {
+    await runAction("Resetting registry source...", resetBtn, async () => {
+      await invoke("set_registry_source", { source: "" });
+      modalEl.close();
+      await loadDashboard();
+    });
+  };
+  exportBtn.onclick = async () => {
+    const destDir = mirrorDirInput.value.trim();
+    if (!destDir) {
+      mirrorStatus.textContent = "Enter a destination folder path.";
+      return;
+    }
+    mirrorStatus.textContent = "Exporting mirror...";
+    await runAction("Exporting offline mirror...", exportBtn, async () => {
+      const rep = await invoke("export_mirror", {
+        destDir,
+        latestOnly: latestOnlyChk.checked,
+      });
+      const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
+      const msg = `Exported ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
+      mirrorStatus.textContent = msg;
+      setStatus(msg);
+    });
+  };
+
+  if (!modalEl.open) modalEl.showModal();
 }
 
 async function performInstall(app, version, btn) {
@@ -61,9 +169,33 @@ function updateCardProgress(appId, p) {
 const gridEl = document.getElementById("grid");
 const statusEl = document.getElementById("statusBar");
 const refreshBtn = document.getElementById("refreshBtn");
+const settingsBtn = document.getElementById("settingsBtn");
+const launcherUpdateBtn = document.getElementById("launcherUpdateBtn");
 const modalEl = document.getElementById("modal");
 
 refreshBtn.onclick = loadDashboard;
+settingsBtn.onclick = openSettings;
+launcherUpdateBtn.onclick = async () => {
+  await runAction("Downloading signed launcher update...", launcherUpdateBtn, async () => {
+    await invoke("install_launcher_update");
+  });
+};
+
+async function checkSelfUpdate() {
+  if (!getInvoke()) return;
+  try {
+    const info = await invoke("check_launcher_update");
+    if (info?.available && info.version) {
+      launcherUpdateBtn.textContent = `Update launcher ${info.version}`;
+      launcherUpdateBtn.hidden = false;
+    } else {
+      launcherUpdateBtn.hidden = true;
+    }
+  } catch (_) {
+    // Silent when offline or before first signed latest.json is published
+    launcherUpdateBtn.hidden = true;
+  }
+}
 document.getElementById("search").oninput = (e) => {
   query = e.target.value.trim().toLowerCase();
   render();
@@ -510,4 +642,4 @@ function escapeHtml(s) {
 }
 
 attachProgressListener();
-loadDashboard();
+loadDashboard().then(() => checkSelfUpdate());
