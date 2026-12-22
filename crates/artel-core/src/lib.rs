@@ -361,10 +361,20 @@ impl LauncherCore {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string()])
+                let graceful = Command::new("taskkill")
+                    .args(["/T", "/PID", &pid.to_string()])
                     .creation_flags(0x08000000)
                     .status();
+                let needs_force = match graceful {
+                    Ok(s) => !s.success(),
+                    Err(_) => true,
+                };
+                if needs_force {
+                    let _ = Command::new("taskkill")
+                        .args(["/T", "/F", "/PID", &pid.to_string()])
+                        .creation_flags(0x08000000)
+                        .status();
+                }
             }
 
             let deadline = std::time::Instant::now() + timeout;
@@ -377,6 +387,14 @@ impl LauncherCore {
                 std::thread::sleep(Duration::from_millis(250));
             }
 
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .creation_flags(0x08000000)
+                    .status();
+            }
             sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), false);
             if let Some(still_alive) = sys.process(target) {
                 let _ = still_alive.kill();
@@ -400,7 +418,22 @@ impl LauncherCore {
 
         let dir = self.apps_dir().join(app_id);
         if dir.exists() {
-            fs::remove_dir_all(dir)?;
+            let mut last_err = None;
+            for _ in 0..8 {
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err.into());
+            }
         }
         state.apps.remove(app_id);
         self.save_state(&state)?;
