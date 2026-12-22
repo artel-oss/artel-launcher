@@ -22,6 +22,7 @@ const I18N = {
     tabStorage: "Storage",
     tabUpdates: "Updates",
     language: "Language",
+    launchAtStartup: "Launch at startup",
     saveReload: "Save & Reload",
     resetDefault: "Reset to default",
     exportMirror: "Export mirror",
@@ -55,6 +56,7 @@ const I18N = {
     tabStorage: "Хранилище",
     tabUpdates: "Обновления",
     language: "Язык",
+    launchAtStartup: "Запускать вместе с системой",
     saveReload: "Сохранить и обновить",
     resetDefault: "Сбросить по умолчанию",
     exportMirror: "Экспортировать зеркало",
@@ -205,6 +207,10 @@ async function openSettings(activeTab = "sources") {
           <option value="ru" ${localeSetting === "ru" ? "selected" : ""}>Русский</option>
         </select>
       </div>
+      <label class="check-row" style="margin-top:8px">
+        <input id="autostartChk" type="checkbox" />
+        <span>${escapeHtml(t("launchAtStartup"))}</span>
+      </label>
       <hr class="divider" />
       <label class="form-label">
         <span>Registry source (HTTPS URL or folder path)</span>
@@ -247,6 +253,26 @@ async function openSettings(activeTab = "sources") {
       } catch (_) {}
       openSettings("sources");
     };
+    const autostartChk = body.querySelector("#autostartChk");
+    if (autostartChk) {
+      invoke("get_autostart")
+        .then((enabled) => {
+          autostartChk.checked = Boolean(enabled);
+        })
+        .catch(() => {
+          autostartChk.disabled = true;
+        });
+      autostartChk.onchange = async () => {
+        try {
+          autostartChk.checked = Boolean(
+            await invoke("set_autostart", { enabled: autostartChk.checked })
+          );
+        } catch (err) {
+          autostartChk.checked = !autostartChk.checked;
+          setStatus(`Error: ${err}`, true);
+        }
+      };
+    }
     const sourceInput = body.querySelector("#sourceInput");
     const mirrorDirInput = body.querySelector("#mirrorDirInput");
     const latestOnlyChk = body.querySelector("#latestOnlyChk");
