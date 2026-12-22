@@ -58,11 +58,13 @@ dependencies = [
 
 [[package]]
 name = "artel-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
+ "base64 0.22.1",
  "dirs 5.0.1",
  "flate2",
  "hex",
+ "minisign-verify",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -76,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "artel-launcher"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "artel-core",
  "serde",

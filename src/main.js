@@ -27,6 +27,10 @@ const I18N = {
     exportMirror: "Export mirror",
     checkUpdates: "Check for updates",
     upToDate: "Up to date",
+    registryLabel: "Registry",
+    sigSigned: "Signed",
+    sigUnsigned: "Unsigned",
+    appsShort: "apps",
   },
   ru: {
     searchPlaceholder: "Поиск приложений...",
@@ -56,6 +60,10 @@ const I18N = {
     exportMirror: "Экспортировать зеркало",
     checkUpdates: "Проверить обновления",
     upToDate: "Актуальная версия",
+    registryLabel: "Реестр",
+    sigSigned: "Подписан",
+    sigUnsigned: "Без подписи",
+    appsShort: "прил.",
   },
 };
 
@@ -493,7 +501,10 @@ async function loadDashboard() {
   }
   await runAction("Loading registry...", refreshBtn, async () => {
     dashboard = await invoke("load_dashboard");
-    setStatus(`Registry: ${dashboard.source} · ${dashboard.registry.apps.length} apps`);
+    const sigBadge = dashboard.signature_verified ? t("sigSigned") : t("sigUnsigned");
+    setStatus(
+      `${t("registryLabel")}: ${dashboard.source} · ${sigBadge} · ${dashboard.registry.apps.length} ${t("appsShort")}`
+    );
     render();
   });
 }
