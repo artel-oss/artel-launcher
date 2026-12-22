@@ -15,12 +15,18 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            optional: false
           - os: ubuntu-latest
-          - os: macos-latest
+            optional: false
+          - os: macos-14
+            optional: true
 
+    continue-on-error: ${{ matrix.optional }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Linux system deps
         if: matrix.os == 'ubuntu-latest'
@@ -39,6 +45,35 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Build release notes from git log
+        id: notes
+        shell: bash
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..${GITHUB_REF_NAME}"
+            LOG=$(git log "$RANGE" --no-merges --pretty=format:"- %s (%h)")
+            COMPARE="**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
+          else
+            LOG=$(git log "${GITHUB_REF_NAME}" --no-merges -n 20 --pretty=format:"- %s (%h)")
+            COMPARE=""
+          fi
+          {
+            echo "body<<EOF"
+            echo "## What's Changed in ${GITHUB_REF_NAME}"
+            echo ""
+            if [ -n "$LOG" ]; then
+              echo "$LOG"
+            else
+              echo "- Maintenance release."
+            fi
+            if [ -n "$COMPARE" ]; then
+              echo ""
+              echo "$COMPARE"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -47,6 +82,6 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Artel Launcher ${{ github.ref_name }}"
-          generateReleaseNotes: true
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false

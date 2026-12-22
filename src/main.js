@@ -617,7 +617,11 @@ function renderMarkdown(md) {
       closeList();
       continue;
     }
-    if (line.startsWith("### ")) {
+    if (line === "---" || line === "***") {
+      flushPara();
+      closeList();
+      out.push('<hr class="divider" />');
+    } else if (line.startsWith("### ")) {
       flushPara();
       closeList();
       out.push(`<h4>${inline(line.slice(4))}</h4>`);
