@@ -1,3 +1,5 @@
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -37,6 +39,8 @@ pub enum ArtelError {
     NotInstalled(String),
     #[error("Invalid registry: {0}")]
     InvalidRegistry(String),
+    #[error("Invalid registry signature: {0}")]
+    InvalidSignature(String),
 }
 
 pub type Result<T> = std::result::Result<T, ArtelError>;
@@ -108,10 +112,52 @@ pub enum ArtifactType {
 
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
+/// Optional pinned Ed25519 minisign public key for `registry.json.sig`.
+/// Set once `REGISTRY_SIGNING_PRIVATE_KEY` is configured in `artel-oss/.github`.
+pub const DEFAULT_REGISTRY_PUBKEY: Option<&str> = None;
 pub const DEFAULT_LAUNCHER_UPDATE_URL: &str =
     "https://github.com/artel-oss/artel-launcher/releases/latest/download/latest.json";
 pub const MAX_REGISTRY_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_REGISTRY_APPS: usize = 64;
+
+fn decode_minisign_text(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("untrusted comment:") {
+        return Ok(trimmed.to_string());
+    }
+    let decoded = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|e| ArtelError::InvalidSignature(format!("base64 decode failed: {e}")))?;
+    String::from_utf8(decoded)
+        .map_err(|e| ArtelError::InvalidSignature(format!("invalid UTF-8 in minisign blob: {e}")))
+}
+
+/// Verifies raw `registry.json` bytes against a Minisign Ed25519 signature.
+/// Accepts either raw minisign text or Tauri-style base64-encoded key/signature blobs.
+pub fn verify_registry_signature(bytes: &[u8], sig_raw: &str, pubkey_raw: &str) -> Result<()> {
+    let pk_trimmed = pubkey_raw.trim();
+    let public_key = if pk_trimmed.starts_with("untrusted comment:") {
+        PublicKey::decode(pk_trimmed)
+    } else if let Some(as_utf8) = BASE64_STANDARD
+        .decode(pk_trimmed)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .filter(|s| s.trim_start().starts_with("untrusted comment:"))
+    {
+        PublicKey::decode(as_utf8.trim())
+    } else {
+        PublicKey::from_base64(pk_trimmed)
+    }
+    .map_err(|e| ArtelError::InvalidSignature(format!("invalid public key: {e}")))?;
+
+    let sig_text = decode_minisign_text(sig_raw)?;
+    let signature = Signature::decode(sig_text.trim())
+        .map_err(|e| ArtelError::InvalidSignature(format!("invalid signature format: {e}")))?;
+
+    public_key
+        .verify(bytes, &signature, false)
+        .map_err(|e| ArtelError::InvalidSignature(format!("verification failed: {e}")))
+}
 
 pub fn is_safe_id(id: &str) -> bool {
     !id.is_empty()
@@ -362,6 +408,30 @@ impl LauncherCore {
     }
 
     pub async fn fetch_registry(&self, url: &str) -> Result<Registry> {
+        let (reg, _) = self
+            .fetch_registry_verified(url, DEFAULT_REGISTRY_PUBKEY, false)
+            .await?;
+        Ok(reg)
+    }
+
+    pub async fn fetch_registry_verified(
+        &self,
+        url: &str,
+        pubkey: Option<&str>,
+        require_signature: bool,
+    ) -> Result<(Registry, Option<String>)> {
+        let (reg, _raw, sig) = self
+            .fetch_registry_bytes_verified(url, pubkey, require_signature)
+            .await?;
+        Ok((reg, sig))
+    }
+
+    async fn fetch_registry_bytes_verified(
+        &self,
+        url: &str,
+        pubkey: Option<&str>,
+        require_signature: bool,
+    ) -> Result<(Registry, Vec<u8>, Option<String>)> {
         let resp = self.http.get(url).send().await?.error_for_status()?;
         if let Some(len) = resp.content_length() {
             if len as usize > MAX_REGISTRY_BYTES {
@@ -370,27 +440,83 @@ impl LauncherCore {
                 )));
             }
         }
-        let bytes = resp.bytes().await?;
+        let bytes = resp.bytes().await?.to_vec();
         if bytes.len() > MAX_REGISTRY_BYTES {
             return Err(ArtelError::InvalidRegistry(format!(
                 "registry exceeds {MAX_REGISTRY_BYTES} bytes ({})",
                 bytes.len()
             )));
         }
+
+        let mut sig_opt = None;
+        if let Some(pk) = pubkey {
+            let sig_url = format!("{url}.sig");
+            if let Ok(sig_resp) = self.http.get(&sig_url).send().await {
+                if sig_resp.status().is_success() {
+                    if let Ok(sig_text) = sig_resp.text().await {
+                        verify_registry_signature(&bytes, &sig_text, pk)?;
+                        sig_opt = Some(sig_text);
+                    }
+                }
+            }
+            if require_signature && sig_opt.is_none() {
+                return Err(ArtelError::InvalidSignature(
+                    "missing registry.json.sig".to_string(),
+                ));
+            }
+        } else if require_signature {
+            return Err(ArtelError::InvalidSignature(
+                "signature required but no public key configured".to_string(),
+            ));
+        }
+
         let reg: Registry = serde_json::from_slice(&bytes)?;
         validate_registry(&reg)?;
-        Ok(reg)
+        Ok((reg, bytes, sig_opt))
     }
 
     pub fn load_registry_file(&self, path: &Path) -> Result<Registry> {
+        self.load_registry_file_verified(path, DEFAULT_REGISTRY_PUBKEY, false)
+    }
+
+    pub fn load_registry_file_verified(
+        &self,
+        path: &Path,
+        pubkey: Option<&str>,
+        require_signature: bool,
+    ) -> Result<Registry> {
         let len = fs::metadata(path)?.len();
         if len as usize > MAX_REGISTRY_BYTES {
             return Err(ArtelError::InvalidRegistry(format!(
                 "registry exceeds {MAX_REGISTRY_BYTES} bytes ({len})"
             )));
         }
-        let raw = fs::read_to_string(path)?;
-        let reg: Registry = serde_json::from_str(&raw)?;
+        let bytes = fs::read(path)?;
+        if bytes.len() > MAX_REGISTRY_BYTES {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "registry exceeds {MAX_REGISTRY_BYTES} bytes ({})",
+                bytes.len()
+            )));
+        }
+
+        if let Some(pk) = pubkey {
+            let sig_path = PathBuf::from(format!("{}.sig", path.display()));
+            if sig_path.exists() {
+                let sig_text = fs::read_to_string(&sig_path)?;
+                verify_registry_signature(&bytes, &sig_text, pk)?;
+            } else if require_signature {
+                return Err(ArtelError::InvalidSignature(format!(
+                    "missing signature file '{}'",
+                    sig_path.display()
+                )));
+            }
+        } else if require_signature {
+            return Err(ArtelError::InvalidSignature(
+                "signature required but no public key configured".to_string(),
+            ));
+        }
+
+        let reg: Registry = serde_json::from_slice(&bytes)?;
         validate_registry(&reg)?;
         Ok(reg)
     }
@@ -400,21 +526,37 @@ impl LauncherCore {
     pub async fn load_registry_from_source(&self, source: &str) -> Result<(Registry, String)> {
         let trimmed = source.trim();
         if is_http_url(trimmed) {
-            match self.fetch_registry(trimmed).await {
-                Ok(reg) => {
+            match self
+                .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, false)
+                .await
+            {
+                Ok((reg, raw_bytes, sig_opt)) => {
                     let _ = fs::create_dir_all(&self.data_dir);
                     let tmp = self.data_dir.join("registry.cache.json.tmp");
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
-                        if fs::write(&tmp, bytes).is_ok() {
-                            let _ = fs::rename(tmp, self.registry_cache_path());
+                    if fs::write(&tmp, &raw_bytes).is_ok() {
+                        let _ = fs::rename(tmp, self.registry_cache_path());
+                    }
+                    let sig_cache =
+                        PathBuf::from(format!("{}.sig", self.registry_cache_path().display()));
+                    if let Some(sig) = sig_opt {
+                        let sig_tmp =
+                            PathBuf::from(format!("{}.sig.tmp", self.registry_cache_path().display()));
+                        if fs::write(&sig_tmp, sig).is_ok() {
+                            let _ = fs::rename(sig_tmp, sig_cache);
                         }
+                    } else {
+                        let _ = fs::remove_file(sig_cache);
                     }
                     Ok((reg, "remote".to_string()))
                 }
                 Err(err) => {
                     let cache = self.registry_cache_path();
                     if cache.exists() {
-                        let reg = self.load_registry_file(&cache)?;
+                        let reg = self.load_registry_file_verified(
+                            &cache,
+                            DEFAULT_REGISTRY_PUBKEY,
+                            false,
+                        )?;
                         Ok((reg, "cache".to_string()))
                     } else {
                         Err(err)
@@ -427,10 +569,14 @@ impl LauncherCore {
             let (base_dir, reg_path) = if raw_path.is_dir() {
                 (raw_path.clone(), raw_path.join("registry.json"))
             } else {
-                let parent = raw_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+                let parent = raw_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
                 (parent, raw_path)
             };
-            let mut reg = self.load_registry_file(&reg_path)?;
+            let mut reg =
+                self.load_registry_file_verified(&reg_path, DEFAULT_REGISTRY_PUBKEY, false)?;
             for app in &mut reg.apps {
                 for ver in &mut app.versions {
                     for art in &mut ver.artifacts {
