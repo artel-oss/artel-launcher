@@ -183,15 +183,22 @@ pub fn validate_registry(reg: &Registry) -> Result<()> {
     Ok(())
 }
 
+fn default_locale() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub registry_source: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             registry_source: DEFAULT_REGISTRY_URL.to_string(),
+            locale: default_locale(),
         }
     }
 }

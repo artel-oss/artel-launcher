@@ -172,13 +172,27 @@ fn set_registry_source(
     app_state: State<'_, AppState>,
     source: String,
 ) -> Result<LauncherConfig, String> {
+    let mut config = app_state.core.load_config().unwrap_or_default();
     let trimmed = source.trim();
-    let config = LauncherConfig {
-        registry_source: if trimmed.is_empty() {
-            DEFAULT_REGISTRY_URL.to_string()
-        } else {
-            trimmed.to_string()
-        },
+    config.registry_source = if trimmed.is_empty() {
+        DEFAULT_REGISTRY_URL.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    app_state
+        .core
+        .save_config(&config)
+        .map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+#[tauri::command]
+fn set_locale(app_state: State<'_, AppState>, locale: String) -> Result<LauncherConfig, String> {
+    let mut config = app_state.core.load_config().unwrap_or_default();
+    config.locale = match locale.trim().to_lowercase().as_str() {
+        "ru" => "ru".to_string(),
+        "en" => "en".to_string(),
+        _ => "auto".to_string(),
     };
     app_state
         .core
@@ -405,6 +419,7 @@ pub fn run() {
             load_dashboard,
             get_config,
             set_registry_source,
+            set_locale,
             export_mirror,
             get_storage_info,
             clear_staging_cache,

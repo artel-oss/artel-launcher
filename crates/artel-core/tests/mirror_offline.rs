@@ -61,6 +61,7 @@ fn offline_mirror_export_load_and_install_verifies_sha256() {
     // Config save/load roundtrip
     let cfg = LauncherConfig {
         registry_source: mirror_dir.to_string_lossy().to_string(),
+        locale: "auto".to_string(),
     };
     core.save_config(&cfg).unwrap();
     let loaded_cfg = core.load_config().unwrap();

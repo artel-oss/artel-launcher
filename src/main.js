@@ -1,3 +1,89 @@
+const I18N = {
+  en: {
+    searchPlaceholder: "Search apps...",
+    settings: "Settings",
+    refresh: "Refresh",
+    allApps: "All apps",
+    installed: "Installed",
+    install: "Install",
+    installing: "Installing...",
+    updating: "Updating...",
+    open: "Open",
+    openUi: "Open UI",
+    stop: "Stop",
+    running: "Running",
+    available: "Available",
+    emptyInstalled: "No installed apps yet.",
+    browseAll: "Browse All apps",
+    noMatches: "No apps match your search.",
+    settingsTitle: "Settings",
+    settingsSub: "Sources, storage & launcher updates",
+    tabSources: "Sources",
+    tabStorage: "Storage",
+    tabUpdates: "Updates",
+    language: "Language",
+    saveReload: "Save & Reload",
+    resetDefault: "Reset to default",
+    exportMirror: "Export mirror",
+    checkUpdates: "Check for updates",
+    upToDate: "Up to date",
+  },
+  ru: {
+    searchPlaceholder: "Поиск приложений...",
+    settings: "Настройки",
+    refresh: "Обновить",
+    allApps: "Все приложения",
+    installed: "Установленные",
+    install: "Установить",
+    installing: "Установка...",
+    updating: "Обновление...",
+    open: "Открыть",
+    openUi: "Открыть UI",
+    stop: "Стоп",
+    running: "Запущено",
+    available: "Доступно",
+    emptyInstalled: "Пока нет установленных приложений.",
+    browseAll: "Перейти ко всем",
+    noMatches: "Ничего не найдено.",
+    settingsTitle: "Настройки",
+    settingsSub: "Источники, хранилище и обновления лаунчера",
+    tabSources: "Источники",
+    tabStorage: "Хранилище",
+    tabUpdates: "Обновления",
+    language: "Язык",
+    saveReload: "Сохранить и обновить",
+    resetDefault: "Сбросить по умолчанию",
+    exportMirror: "Экспортировать зеркало",
+    checkUpdates: "Проверить обновления",
+    upToDate: "Актуальная версия",
+  },
+};
+
+let localeSetting = "auto";
+
+function activeLang() {
+  if (localeSetting === "ru" || localeSetting === "en") return localeSetting;
+  return navigator.language?.toLowerCase().startsWith("ru") ? "ru" : "en";
+}
+
+function t(key) {
+  const lang = activeLang();
+  return I18N[lang]?.[key] || I18N.en[key] || key;
+}
+
+function applyStaticLabels() {
+  const search = document.getElementById("search");
+  if (search) search.placeholder = t("searchPlaceholder");
+  const sb = document.getElementById("settingsBtn");
+  if (sb) sb.textContent = t("settings");
+  const rb = document.getElementById("refreshBtn");
+  if (rb) rb.textContent = t("refresh");
+  const allTab = document.querySelector('[data-tab="all"]');
+  if (allTab) allTab.textContent = t("allApps");
+  const instTab = document.querySelector('[data-tab="installed"]');
+  if (instTab) instTab.textContent = t("installed");
+}
+
 function getInvoke() {
   return window.__TAURI__?.core?.invoke;
 }
@@ -58,6 +144,7 @@ async function openSettings(activeTab = "sources") {
   try {
     const cfg = await invoke("get_config");
     currentSource = cfg.registry_source || currentSource;
+    localeSetting = cfg.locale || localeSetting;
   } catch (_) {}
 
   let storage = null;
@@ -79,17 +166,17 @@ async function openSettings(activeTab = "sources") {
   modalEl.innerHTML = `
     <div class="modal-header">
       <div class="modal-head-left">
-        <h2>Settings</h2>
-        <p class="modal-sub">Sources, storage & launcher updates</p>
+        <h2>${escapeHtml(t("settingsTitle"))}</h2>
+        <p class="modal-sub">${escapeHtml(t("settingsSub"))}</p>
       </div>
       <div class="modal-head-actions">
         <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
       </div>
     </div>
     <div class="modal-tabs">
-      <button class="tab ${activeTab === "sources" ? "active" : ""}" data-stab="sources">Sources</button>
-      <button class="tab ${activeTab === "storage" ? "active" : ""}" data-stab="storage">Storage</button>
-      <button class="tab ${activeTab === "updates" ? "active" : ""}" data-stab="updates">Updates</button>
+      <button class="tab ${activeTab === "sources" ? "active" : ""}" data-stab="sources">${escapeHtml(t("tabSources"))}</button>
+      <button class="tab ${activeTab === "storage" ? "active" : ""}" data-stab="storage">${escapeHtml(t("tabStorage"))}</button>
+      <button class="tab ${activeTab === "updates" ? "active" : ""}" data-stab="updates">${escapeHtml(t("tabUpdates"))}</button>
     </div>
     <div id="settingsBody" class="modal-body"></div>
   `;
@@ -102,14 +189,23 @@ async function openSettings(activeTab = "sources") {
   const body = modalEl.querySelector("#settingsBody");
   if (activeTab === "sources") {
     body.innerHTML = `
+      <div class="kv-row">
+        <span class="kv-key">${escapeHtml(t("language"))}</span>
+        <select id="localeSelect">
+          <option value="auto" ${localeSetting === "auto" ? "selected" : ""}>Auto</option>
+          <option value="en" ${localeSetting === "en" ? "selected" : ""}>English</option>
+          <option value="ru" ${localeSetting === "ru" ? "selected" : ""}>Русский</option>
+        </select>
+      </div>
+      <hr class="divider" />
       <label class="form-label">
         <span>Registry source (HTTPS URL or folder path)</span>
         <input id="sourceInput" value="${escapeHtml(currentSource)}" placeholder="https://... or \\\\server\\share\\artel or D:\\artel-mirror" />
       </label>
       <p class="hint">Supports remote HTTP(S) feeds (GitHub / Nexus / Nginx) and local or SMB folders containing <code>registry.json</code> + <code>artifacts/</code>.</p>
       <div class="actions">
-        <button id="saveSourceBtn" class="btn btn-primary">Save & Reload</button>
-        <button id="resetSourceBtn" class="btn">Reset to default</button>
+        <button id="saveSourceBtn" class="btn btn-primary">${escapeHtml(t("saveReload"))}</button>
+        <button id="resetSourceBtn" class="btn">${escapeHtml(t("resetDefault"))}</button>
       </div>
       <hr class="divider" />
       <h3 class="section-title" style="margin:0">Export Offline Mirror</h3>
@@ -133,6 +229,16 @@ async function openSettings(activeTab = "sources") {
       <div id="mirrorStatus" class="hint"></div>
     `;
 
+    const localeSelect = body.querySelector("#localeSelect");
+    localeSelect.onchange = async () => {
+      localeSetting = localeSelect.value;
+      applyStaticLabels();
+      render();
+      try {
+        await invoke("set_locale", { locale: localeSetting });
+      } catch (_) {}
+      openSettings("sources");
+    };
     const sourceInput = body.querySelector("#sourceInput");
     const mirrorDirInput = body.querySelector("#mirrorDirInput");
     const latestOnlyChk = body.querySelector("#latestOnlyChk");
@@ -442,11 +548,11 @@ function render() {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     if (currentTab === "installed") {
-      empty.innerHTML = `<p>No installed apps yet.</p>`;
-      const goBtn = button("Browse All apps", "btn", () => setTab("all"));
+      empty.innerHTML = `<p>${escapeHtml(t("emptyInstalled"))}</p>`;
+      const goBtn = button(t("browseAll"), "btn", () => setTab("all"));
       empty.appendChild(goBtn);
     } else {
-      empty.textContent = "No apps match your search.";
+      empty.textContent = t("noMatches");
     }
     gridEl.appendChild(empty);
     return;
@@ -473,8 +579,8 @@ function render() {
         <button class="btn btn-sm" data-menu="${escapeHtml(app.id)}" title="Details">...</button>
       </div>
       <div class="meta">
-        <span>${inst ? `Installed: ${escapeHtml(inst.current_version)}` : `Available: ${escapeHtml(latest?.version || "-")}`}${size ? ` · ${size}` : ""}</span>
-        <span>${isRunning ? '<span class="badge-run">Running</span>' : escapeHtml(app.runtime)}</span>
+        <span>${inst ? `${escapeHtml(t("installed"))}: ${escapeHtml(inst.current_version)}` : `${escapeHtml(t("available"))}: ${escapeHtml(latest?.version || "-")}`}${size ? ` · ${size}` : ""}</span>
+        <span>${isRunning ? `<span class="badge-run">${escapeHtml(t("running"))}</span>` : escapeHtml(app.runtime)}</span>
       </div>
       <div class="progress-wrap" data-progress="${escapeHtml(app.id)}" ${downloadProgress.has(app.id) ? "" : "hidden"}>
         <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
@@ -487,7 +593,7 @@ function render() {
     actions.onclick = (e) => e.stopPropagation();
     const isBusy = activeInstalls.has(app.id);
     if (!inst) {
-      const b = button(isBusy ? "Installing..." : "Install", "btn btn-primary", async () => {
+      const b = button(isBusy ? t("installing") : t("install"), "btn btn-primary", async () => {
         await performInstall(app, latest.version, b);
       });
       b.disabled = isBusy;
@@ -495,7 +601,7 @@ function render() {
     } else {
       if (isRunning) {
         if (app.health_url) {
-          const uiBtn = button("Open UI", "btn btn-primary", async () => {
+          const uiBtn = button(t("openUi"), "btn btn-primary", async () => {
             await runAction(`Opening ${app.health_url}...`, uiBtn, async () => {
               await invoke("open_url", { url: app.health_url });
               setStatus(`Opened ${app.health_url}`);
@@ -503,7 +609,7 @@ function render() {
           });
           actions.appendChild(uiBtn);
         }
-        const stopBtn = button("Stop", "btn btn-danger", async () => {
+        const stopBtn = button(t("stop"), "btn btn-danger", async () => {
           await runAction(`Stopping ${app.name}...`, stopBtn, async () => {
             await invoke("stop_app", { appId: app.id });
             await loadDashboard();
@@ -511,7 +617,7 @@ function render() {
         });
         actions.appendChild(stopBtn);
       } else {
-        const openBtn = button("Open", "btn btn-primary", async () => {
+        const openBtn = button(t("open"), "btn btn-primary", async () => {
           await runAction(`Starting ${app.name}...`, openBtn, async () => {
             await invoke("launch_app", {
               appId: app.id,
@@ -524,7 +630,7 @@ function render() {
         actions.appendChild(openBtn);
       }
       if (hasUpdate) {
-        const updBtn = button(isBusy ? "Updating..." : `Update ${latest.version}`, "btn", async () => {
+        const updBtn = button(isBusy ? t("updating") : `Update ${latest.version}`, "btn", async () => {
           await performInstall(app, latest.version, updBtn);
         });
         updBtn.disabled = isBusy;
@@ -821,4 +927,14 @@ function escapeHtml(s) {
 }
 
 attachProgressListener();
-loadDashboard().then(() => checkSelfUpdate());
+(async () => {
+  if (getInvoke()) {
+    try {
+      const cfg = await invoke("get_config");
+      if (cfg?.locale) localeSetting = cfg.locale;
+    } catch (_) {}
+  }
+  applyStaticLabels();
+  await loadDashboard();
+  checkSelfUpdate();
+})();
