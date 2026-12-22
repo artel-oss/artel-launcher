@@ -104,6 +104,8 @@ pub enum ArtifactType {
 
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
+pub const DEFAULT_LAUNCHER_UPDATE_URL: &str =
+    "https://github.com/artel-oss/artel-launcher/releases/latest/download/latest.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
@@ -122,6 +124,7 @@ impl Default for LauncherConfig {
 pub struct MirrorReport {
     pub apps_exported: usize,
     pub artifacts_exported: usize,
+    pub launcher_exported: bool,
     pub manifest_path: String,
 }
 
@@ -400,6 +403,11 @@ impl LauncherCore {
             });
         }
 
+        let launcher_exported = self
+            .export_launcher_mirror(DEFAULT_LAUNCHER_UPDATE_URL, dest_dir, &mut on_progress)
+            .await
+            .unwrap_or(false);
+
         let _ = fs::remove_dir_all(&staging_root);
 
         let mirrored_registry = Registry {
@@ -415,8 +423,71 @@ impl LauncherCore {
         Ok(MirrorReport {
             apps_exported: mirrored_registry.apps.len(),
             artifacts_exported,
+            launcher_exported,
             manifest_path: manifest_path.to_string_lossy().to_string(),
         })
+    }
+
+    /// Mirrors Tauri updater `latest.json` and signed installer payloads into `<dest_dir>/launcher/`.
+    /// Preserves cryptographic signatures byte-for-byte.
+    pub async fn export_launcher_mirror<F>(
+        &self,
+        latest_json_url: &str,
+        dest_dir: &Path,
+        on_progress: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(String, u64, u64) + Send,
+    {
+        let mut json: serde_json::Value = self
+            .http
+            .get(latest_json_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let launcher_dir = dest_dir.join("launcher");
+        let staging_dir = dest_dir.join(".staging");
+        fs::create_dir_all(&launcher_dir)?;
+        fs::create_dir_all(&staging_dir)?;
+
+        let mut downloaded_any = false;
+        if let Some(platforms) = json.get_mut("platforms").and_then(|v| v.as_object_mut()) {
+            for (platform_key, entry) in platforms.iter_mut() {
+                let Some(url_str) = entry.get("url").and_then(|v| v.as_str()).map(String::from)
+                else {
+                    continue;
+                };
+                let filename = url_str
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(platform_key.as_str())
+                    .to_string();
+                let final_path = launcher_dir.join(&filename);
+                if !final_path.exists() {
+                    let stage_path = staging_dir.join(format!("launcher-{filename}"));
+                    let label = format!("launcher {platform_key}");
+                    self.download_file(&url_str, &stage_path, 0, &mut |done, total| {
+                        on_progress(label.clone(), done, total);
+                    })
+                    .await?;
+                    fs::rename(&stage_path, &final_path)?;
+                }
+                entry["url"] = serde_json::Value::String(format!("launcher/{filename}"));
+                downloaded_any = true;
+            }
+        }
+
+        if downloaded_any {
+            let out_path = launcher_dir.join("latest.json");
+            let tmp = launcher_dir.join("latest.json.tmp");
+            fs::write(&tmp, serde_json::to_vec_pretty(&json)?)?;
+            fs::rename(tmp, out_path)?;
+        }
+        Ok(downloaded_any)
     }
 
     pub fn is_pid_running(pid: u32) -> bool {

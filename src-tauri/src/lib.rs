@@ -1,12 +1,100 @@
 use artel_core::{
     default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore, LauncherState,
-    MirrorReport, Registry, DEFAULT_REGISTRY_URL,
+    MirrorReport, Registry, DEFAULT_LAUNCHER_UPDATE_URL, DEFAULT_REGISTRY_URL,
 };
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_updater::UpdaterExt;
+
+#[derive(Serialize)]
+struct LauncherUpdateInfo {
+    available: bool,
+    current_version: String,
+    version: Option<String>,
+    notes: Option<String>,
+    endpoint: String,
+}
+
+fn resolve_updater_endpoint(registry_source: &str) -> String {
+    let trimmed = registry_source.trim();
+    if trimmed == DEFAULT_REGISTRY_URL || trimmed.is_empty() {
+        return DEFAULT_LAUNCHER_UPDATE_URL.to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let base = trimmed
+            .strip_suffix("/registry.json")
+            .unwrap_or(trimmed)
+            .trim_end_matches('/');
+        return format!("{base}/launcher/latest.json");
+    }
+    DEFAULT_LAUNCHER_UPDATE_URL.to_string()
+}
+
+#[tauri::command]
+async fn check_launcher_update(
+    handle: AppHandle,
+    app_state: State<'_, AppState>,
+) -> Result<LauncherUpdateInfo, String> {
+    let config = app_state.core.load_config().unwrap_or_default();
+    let endpoint = resolve_updater_endpoint(&config.registry_source);
+    let url = endpoint
+        .parse()
+        .map_err(|e: url::ParseError| e.to_string())?;
+    let updater = handle
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let current_version = handle.package_info().version.to_string();
+    match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => Ok(LauncherUpdateInfo {
+            available: true,
+            current_version,
+            version: Some(update.version),
+            notes: update.body,
+            endpoint,
+        }),
+        None => Ok(LauncherUpdateInfo {
+            available: false,
+            current_version,
+            version: None,
+            notes: None,
+            endpoint,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn install_launcher_update(
+    handle: AppHandle,
+    app_state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let config = app_state.core.load_config().unwrap_or_default();
+    let endpoint = resolve_updater_endpoint(&config.registry_source);
+    let url = endpoint
+        .parse()
+        .map_err(|e: url::ParseError| e.to_string())?;
+    let updater = handle
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    handle.restart();
+}
 
 const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.example.json");
 
@@ -247,12 +335,15 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             load_dashboard,
             get_config,
             set_registry_source,
             export_mirror,
+            check_launcher_update,
+            install_launcher_update,
             install_app,
             launch_app,
             open_url,
