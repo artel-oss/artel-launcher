@@ -1,0 +1,20 @@
+[package]
+name = "artel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core registry, installer, updater, and PID-tracking engine for Artel Launcher"
+
+[dependencies]
+dirs = "5"
+flate2 = "1"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = "0.33"
+tar = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "time"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

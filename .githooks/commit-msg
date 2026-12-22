@@ -1,0 +1,25 @@
+#!/bin/sh
+
+if test -f "$(git rev-parse --git-path MERGE_HEAD)"; then
+    exec "$(dirname "$0")/pre-commit"
+fi
+
+LC_ALL=C.UTF-8
+export LC_ALL
+
+subject=$(git stripspace < "$1" | awk '
+    !NF { exit }
+    { printf "%s%s", separator, $0; separator = " " }
+')
+
+if test "${#subject}" -gt 72; then
+    printf 'Сократите заголовок коммита до 72 символов (сейчас %s).\n' "${#subject}" >&2
+    exit 1
+fi
+
+if ! printf '%s\n' "$subject" | grep -Eq '^(feat|fix|docs|refactor|test|chore)\((core|ui|tauri|registry|docs|ci|git|tests)\): [^[:space:]]'; then
+    printf '%s\n' 'Формат заголовка: тип(область): Описание' \
+        'Типы: feat, fix, docs, refactor, test, chore.' \
+        'Области: core, ui, tauri, registry, docs, ci, git, tests.' >&2
+    exit 1
+fi

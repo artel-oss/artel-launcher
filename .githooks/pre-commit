@@ -1,0 +1,26 @@
+#!/bin/sh
+
+branch=$(git symbolic-ref --quiet HEAD)
+branch=${branch#refs/heads/}
+
+if test "$branch" = main && test -f "$(git rev-parse --git-path MERGE_HEAD)"; then
+    exit 0
+fi
+
+case "$branch" in
+    main|master)
+        printf '%s\n' 'Коммиты в main и master запрещены. Используйте рабочую ветку и PR.' >&2
+        exit 1
+        ;;
+    feature/*|fix/*|docs/*|refactor/*|test/*|chore/*|release/*|hotfix/*)
+        exit 0
+        ;;
+    develop|integration/*|'')
+        if test -f "$(git rev-parse --git-path MERGE_HEAD)"; then
+            exit 0
+        fi
+        ;;
+esac
+
+printf '%s\n' 'Создайте рабочую ветку: feature/, fix/, docs/, refactor/, test/, chore/, release/ или hotfix/.' >&2
+exit 1

@@ -1,0 +1,23 @@
+# target/node/os
+target/
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# local launcher state & logs
+.artel-state/
+*.log
+*.tmp
+
+# env & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

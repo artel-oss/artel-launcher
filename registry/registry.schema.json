@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artel-oss.github.io/registry.schema.json",
+  "title": "Artel OSS Registry",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "apps"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "apps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "tagline", "repo", "runtime", "versions"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "name": { "type": "string" },
+          "tagline": { "type": "string" },
+          "repo": { "type": "string" },
+          "runtime": { "type": "string", "enum": ["native", "bundled-jvm", "jvm"] },
+          "preserve_files": { "type": "array", "items": { "type": "string" } },
+          "default_args": { "type": "array", "items": { "type": "string" } },
+          "health_url": { "type": "string" },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["version", "released_at", "artifacts"],
+              "properties": {
+                "version": { "type": "string" },
+                "released_at": { "type": "string" },
+                "notes": { "type": "string" },
+                "artifacts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["os", "arch", "type", "url", "size", "entry"],
+                    "properties": {
+                      "os": { "type": "string", "enum": ["windows", "linux", "macos", "any"] },
+                      "arch": { "type": "string", "enum": ["x64", "arm64", "any"] },
+                      "type": { "type": "string", "enum": ["zip", "tar.gz", "binary", "jar"] },
+                      "url": { "type": "string", "format": "uri" },
+                      "sha256": { "type": ["string", "null"] },
+                      "size": { "type": "integer", "minimum": 0 },
+                      "entry": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

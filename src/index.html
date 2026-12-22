@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Artel Launcher</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">ARTEL <span>OSS</span></div>
+      <div class="search-wrap">
+        <input id="search" type="search" placeholder="Search apps..." />
+      </div>
+      <button id="refreshBtn" class="btn">Refresh</button>
+    </header>
+
+    <main class="container">
+      <div class="toolbar">
+        <div class="tabs">
+          <button class="tab active" data-tab="all">All apps</button>
+          <button class="tab" data-tab="installed">Installed</button>
+        </div>
+        <div id="statusBar" class="status-text">Loading registry...</div>
+      </div>
+
+      <section id="grid" class="grid"></section>
+    </main>
+
+    <dialog id="modal" class="modal">
+      <div class="modal-header">
+        <h2 id="modalTitle">Details</h2>
+        <button id="modalClose" class="btn btn-sm">Close</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </dialog>
+
+    <script src="main.js"></script>
+  </body>
+</html>
