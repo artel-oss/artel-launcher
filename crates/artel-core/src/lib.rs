@@ -112,9 +112,10 @@ pub enum ArtifactType {
 
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
-/// Optional pinned Ed25519 minisign public key for `registry.json.sig`.
-/// Set once `REGISTRY_SIGNING_PRIVATE_KEY` is configured in `artel-oss/.github`.
-pub const DEFAULT_REGISTRY_PUBKEY: Option<&str> = None;
+/// Pinned Ed25519 minisign public key for `registry.json.sig`.
+pub const DEFAULT_REGISTRY_PUBKEY: Option<&str> = Some(
+    "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0MzRFQTM5M0M1MUUyNDcKUldSSDRsRThPZW8wRlBscWwrQzd4S1ZZUWRESHlHNkVjSVJzWllkSmlOeHRUTFBVekxralVkVUoK",
+);
 pub const DEFAULT_LAUNCHER_UPDATE_URL: &str =
     "https://github.com/artel-oss/artel-launcher/releases/latest/download/latest.json";
 pub const MAX_REGISTRY_BYTES: usize = 1024 * 1024; // 1 MiB
