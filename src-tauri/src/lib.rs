@@ -1,16 +1,17 @@
-use artel_core::{default_data_dir, AppEntry, InstalledApp, LauncherCore, LauncherState, Registry};
+use artel_core::{
+    default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore, LauncherState,
+    MirrorReport, Registry, DEFAULT_REGISTRY_URL,
+};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
-const DEFAULT_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
 const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.example.json");
 
 struct AppState {
     core: LauncherCore,
-    registry_url: String,
 }
 
 #[derive(Serialize)]
@@ -19,12 +20,18 @@ struct DashboardPayload {
     state: LauncherState,
     running_ids: Vec<String>,
     source: String,
+    registry_source: String,
 }
 
 #[tauri::command]
 async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPayload, String> {
-    let (registry, source) = match app_state.core.fetch_registry(&app_state.registry_url).await {
-        Ok(reg) => (reg, "remote".to_string()),
+    let config = app_state.core.load_config().unwrap_or_default();
+    let (registry, source) = match app_state
+        .core
+        .load_registry_from_source(&config.registry_source)
+        .await
+    {
+        Ok(pair) => pair,
         Err(_) => {
             let reg: Registry =
                 serde_json::from_str(EMBEDDED_FALLBACK_REGISTRY).map_err(|e| e.to_string())?;
@@ -44,7 +51,73 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
         state,
         running_ids,
         source,
+        registry_source: config.registry_source,
     })
+}
+
+#[tauri::command]
+fn get_config(app_state: State<'_, AppState>) -> Result<LauncherConfig, String> {
+    app_state.core.load_config().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_registry_source(
+    app_state: State<'_, AppState>,
+    source: String,
+) -> Result<LauncherConfig, String> {
+    let trimmed = source.trim();
+    let config = LauncherConfig {
+        registry_source: if trimmed.is_empty() {
+            DEFAULT_REGISTRY_URL.to_string()
+        } else {
+            trimmed.to_string()
+        },
+    };
+    app_state
+        .core
+        .save_config(&config)
+        .map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+#[derive(Clone, Serialize)]
+struct MirrorProgress {
+    label: String,
+    downloaded: u64,
+    total: u64,
+}
+
+#[tauri::command]
+async fn export_mirror(
+    handle: AppHandle,
+    app_state: State<'_, AppState>,
+    dest_dir: String,
+    latest_only: bool,
+) -> Result<MirrorReport, String> {
+    let trimmed = dest_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Destination folder is required".to_string());
+    }
+    let config = app_state.core.load_config().map_err(|e| e.to_string())?;
+    let (registry, _) = app_state
+        .core
+        .load_registry_from_source(&config.registry_source)
+        .await
+        .map_err(|e| e.to_string())?;
+    app_state
+        .core
+        .export_mirror(&registry, &PathBuf::from(trimmed), latest_only, move |label, downloaded, total| {
+            let _ = handle.emit(
+                "mirror-progress",
+                MirrorProgress {
+                    label,
+                    downloaded,
+                    total,
+                },
+            );
+        })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Serialize)]
@@ -171,13 +244,15 @@ fn set_launch_args(
 pub fn run() {
     let state = AppState {
         core: LauncherCore::new(default_data_dir()),
-        registry_url: DEFAULT_REGISTRY_URL.to_string(),
     };
 
     tauri::Builder::default()
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             load_dashboard,
+            get_config,
+            set_registry_source,
+            export_mirror,
             install_app,
             launch_app,
             open_url,
