@@ -392,6 +392,25 @@ async function loadDashboard() {
   });
 }
 
+function renderAppIcon(app) {
+  const cleanName = String(app.name || app.id || "?").replace(/^Artel\s+/i, "").trim();
+  const initial = (cleanName[0] || "?").toUpperCase();
+  const palette = [
+    "linear-gradient(135deg, #2563eb, #1d4ed8)",
+    "linear-gradient(135deg, #059669, #047857)",
+    "linear-gradient(135deg, #7c3aed, #5b21b6)",
+    "linear-gradient(135deg, #d97706, #b45309)",
+    "linear-gradient(135deg, #0891b2, #0e7490)",
+  ];
+  let hash = 0;
+  for (const ch of String(app.id || cleanName)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  const bg = palette[hash % palette.length];
+  if (app.icon && /^https?:\/\//i.test(app.icon)) {
+    return `<span class="app-icon" style="background:${bg}"><img src="${escapeHtml(app.icon)}" alt="" onerror="this.remove();this.parentElement.textContent='${escapeHtml(initial)}'" /></span>`;
+  }
+  return `<span class="app-icon" style="background:${bg}">${escapeHtml(initial)}</span>`;
+}
+
 function formatSize(version) {
   if (!version?.artifacts?.length) return "";
   const win = version.artifacts.find((a) => a.os === "windows" && a.arch === "x64");
@@ -444,9 +463,12 @@ function render() {
     card.className = "card";
     card.innerHTML = `
       <div class="card-head">
-        <div>
-          <h3 class="card-title">${escapeHtml(app.name)}</h3>
-          <p class="card-sub">${escapeHtml(app.tagline)}</p>
+        <div class="card-head-main">
+          ${renderAppIcon(app)}
+          <div>
+            <h3 class="card-title">${escapeHtml(app.name)}</h3>
+            <p class="card-sub">${escapeHtml(app.tagline)}</p>
+          </div>
         </div>
         <button class="btn btn-sm" data-menu="${escapeHtml(app.id)}" title="Details">...</button>
       </div>
@@ -544,9 +566,12 @@ function openDetails(app, inst, activeTab = "overview") {
 
     modalEl.innerHTML = `
       <div class="modal-header">
-        <div class="modal-head-left">
-          <h2>${escapeHtml(app.name)}</h2>
-          <p class="modal-sub">${escapeHtml(app.tagline)}</p>
+        <div class="card-head-main modal-head-left">
+          ${renderAppIcon(app)}
+          <div>
+            <h2>${escapeHtml(app.name)}</h2>
+            <p class="modal-sub">${escapeHtml(app.tagline)}</p>
+          </div>
         </div>
         <div class="modal-head-actions">
           <div id="headPrimary" class="actions"></div>
