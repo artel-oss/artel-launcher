@@ -33,7 +33,16 @@ function attachProgressListener() {
     const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
     const mbDone = (p.downloaded / (1024 * 1024)).toFixed(1);
     const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
-    setStatus(`Mirroring ${p.label}: ${mbDone} / ${mbTotal} MB (${pct}%)`);
+    const text = `Mirroring ${p.label}: ${mbDone} / ${mbTotal} MB (${pct}%)`;
+    setStatus(text);
+    const modalStatus = document.getElementById("mirrorStatus");
+    if (modalStatus) modalStatus.textContent = text;
+    const modalFill = document.getElementById("mirrorProgressFill");
+    const modalWrap = document.getElementById("mirrorProgressWrap");
+    if (modalWrap && modalFill) {
+      modalWrap.hidden = false;
+      modalFill.style.width = `${pct}%`;
+    }
   });
 }
 
@@ -76,6 +85,9 @@ async function openSettings() {
         <span>Latest version only (recommended)</span>
       </label>
       <button id="exportMirrorBtn" class="btn btn-primary">Export mirror</button>
+      <div id="mirrorProgressWrap" class="progress-wrap" hidden>
+        <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
+      </div>
       <div id="mirrorStatus" class="hint"></div>
     </div>
   `;
