@@ -21,3 +21,6 @@ src-tauri/gen/schemas/
 .idea/
 .DS_Store
 Thumbs.db
+
+# local UI reference screenshots (third-party)
+docs/references/
