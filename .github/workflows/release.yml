@@ -47,6 +47,6 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Artel Launcher ${{ github.ref_name }}"
-          releaseBody: "Automated cross-platform build of Artel Launcher."
+          generateReleaseNotes: true
           releaseDraft: false
           prerelease: false

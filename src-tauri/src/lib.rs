@@ -181,6 +181,7 @@ async fn export_mirror(
     app_state: State<'_, AppState>,
     dest_dir: String,
     latest_only: bool,
+    current_os_only: Option<bool>,
 ) -> Result<MirrorReport, String> {
     let trimmed = dest_dir.trim();
     if trimmed.is_empty() {
@@ -194,16 +195,22 @@ async fn export_mirror(
         .map_err(|e| e.to_string())?;
     app_state
         .core
-        .export_mirror(&registry, &PathBuf::from(trimmed), latest_only, move |label, downloaded, total| {
-            let _ = handle.emit(
-                "mirror-progress",
-                MirrorProgress {
-                    label,
-                    downloaded,
-                    total,
-                },
-            );
-        })
+        .export_mirror(
+            &registry,
+            &PathBuf::from(trimmed),
+            latest_only,
+            current_os_only.unwrap_or(false),
+            move |label, downloaded, total| {
+                let _ = handle.emit(
+                    "mirror-progress",
+                    MirrorProgress {
+                        label,
+                        downloaded,
+                        total,
+                    },
+                );
+            },
+        )
         .await
         .map_err(|e| e.to_string())
 }

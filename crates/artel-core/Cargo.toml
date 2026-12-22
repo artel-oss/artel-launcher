@@ -9,7 +9,7 @@ description = "Core registry, installer, updater, and PID-tracking engine for Ar
 dirs = "5"
 flate2 = "1"
 hex = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
