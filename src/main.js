@@ -382,19 +382,26 @@ function openDetails(app, inst, activeTab = "overview") {
       };
     } else if (activeTab === "notes") {
       body.innerHTML = `
-        <div class="kv-row">
-          <h3 class="section-title" style="margin:0">Release notes · ${escapeHtml(selected?.version || "-")}</h3>
-          <select id="verSelect">
-            ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`).join("")}
-          </select>
+        <div class="release-feed">
+          ${app.versions
+            .map((v, idx) => {
+              const isLatest = idx === 0;
+              const isInstalled = inst?.current_version === v.version;
+              return `
+                <article class="release-item">
+                  <div class="release-head">
+                    <h3 class="release-ver">v${escapeHtml(v.version)}</h3>
+                    ${isLatest ? '<span class="pill pill-latest">Latest</span>' : ""}
+                    ${isInstalled ? '<span class="pill pill-installed">Installed</span>' : ""}
+                  </div>
+                  <p class="notes-date">${v.released_at ? escapeHtml(formatDate(v.released_at)) : ""}</p>
+                  <div class="notes-box tall">${renderMarkdown(v.notes || "No notes published with this release.")}</div>
+                </article>
+              `;
+            })
+            .join("")}
         </div>
-        <p class="notes-date">${selected?.released_at ? `Released ${escapeHtml(formatDate(selected.released_at))}` : ""}</p>
-        <div class="notes-box tall">${renderMarkdown(selected?.notes || "No notes published with this release.")}</div>
       `;
-      body.querySelector("#verSelect").onchange = (e) => {
-        selectedVer = e.target.value;
-        draw();
-      };
     } else if (activeTab === "manage" && inst) {
       body.innerHTML = `
         <label>

@@ -233,6 +233,28 @@ body {
   line-height: 1.5;
 }
 .notes-box.tall { max-height: none; overflow-y: visible; }
+.release-feed { display: flex; flex-direction: column; gap: 16px; }
+.release-item {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 14px;
+}
+.release-item:last-child { border-bottom: none; padding-bottom: 0; }
+.release-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.release-ver { font-size: 16px; font-weight: 700; margin: 0; }
+.pill {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.pill-latest { border-color: var(--accent); color: var(--accent); }
+.pill-installed { border-color: var(--ok); color: var(--ok); }
 .notes-box h3, .notes-box h4 { margin: 8px 0 4px; font-size: 13px; color: var(--text); }
 .notes-box h3:first-child, .notes-box h4:first-child { margin-top: 0; }
 .notes-box p { margin: 4px 0; color: #c7cedb; }
