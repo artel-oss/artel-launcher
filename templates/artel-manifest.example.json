@@ -1,0 +1,24 @@
+{
+  "id": "vodianoy-base",
+  "name": "VodianoyBase",
+  "tagline": "Git-like version control for PostgreSQL schemas",
+  "repo": "artel-oss/VodianoyBase",
+  "runtime": "bundled-jvm",
+  "preserve_files": ["pgvc-environments.json"],
+  "default_args": [],
+  "health_url": "http://127.0.0.1:8765",
+  "version": "1.10.5",
+  "released_at": "2026-12-22T07:51:47Z",
+  "notes": "Short Markdown release notes.",
+  "artifacts": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "type": "zip",
+      "url": "https://github.com/artel-oss/VodianoyBase/releases/download/v1.10.5/VodianoyBase-1.10.5-windows-x64.zip",
+      "sha256": "<64-char-hex>",
+      "size": 56296420,
+      "entry": "VodianoyBase/VodianoyBase.exe"
+    }
+  ]
+}

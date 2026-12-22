@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check artel-core
+        run: cargo check -p artel-core --all-targets
+      - name: Validate JSON files
+        run: |
+          node -e "
+            for (const f of ['registry/registry.schema.json', 'registry/registry.example.json', 'templates/artel-manifest.example.json', 'package.json', 'src-tauri/tauri.conf.json']) {
+              JSON.parse(require('fs').readFileSync(f, 'utf8'));
+              console.log('OK:', f);
+            }
+          "
