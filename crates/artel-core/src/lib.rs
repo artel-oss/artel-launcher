@@ -35,6 +35,8 @@ pub enum ArtelError {
     AppRunning(String, u32),
     #[error("App {0} is not installed")]
     NotInstalled(String),
+    #[error("Invalid registry: {0}")]
+    InvalidRegistry(String),
 }
 
 pub type Result<T> = std::result::Result<T, ArtelError>;
@@ -106,6 +108,78 @@ pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
 pub const DEFAULT_LAUNCHER_UPDATE_URL: &str =
     "https://github.com/artel-oss/artel-launcher/releases/latest/download/latest.json";
+pub const MAX_REGISTRY_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_REGISTRY_APPS: usize = 64;
+
+pub fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
+}
+
+pub fn validate_registry(reg: &Registry) -> Result<()> {
+    if reg.apps.len() > MAX_REGISTRY_APPS {
+        return Err(ArtelError::InvalidRegistry(format!(
+            "too many apps ({} > {MAX_REGISTRY_APPS})",
+            reg.apps.len()
+        )));
+    }
+    for app in &reg.apps {
+        if !is_safe_id(&app.id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{}'",
+                app.id
+            )));
+        }
+        for pf in &app.preserve_files {
+            if !is_safe_rel_path(pf) {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "unsafe preserve_files path '{pf}' in '{}'",
+                    app.id
+                )));
+            }
+        }
+        for ver in &app.versions {
+            if ver.version.is_empty()
+                || ver.version.contains("..")
+                || ver.version.contains('/')
+                || ver.version.contains('\\')
+            {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "unsafe version '{}' in '{}'",
+                    ver.version, app.id
+                )));
+            }
+            for art in &ver.artifacts {
+                if !is_safe_rel_path(&art.entry) {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "unsafe entry '{}' in '{}'",
+                        art.entry, app.id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
@@ -279,13 +353,37 @@ impl LauncherCore {
     }
 
     pub async fn fetch_registry(&self, url: &str) -> Result<Registry> {
-        let reg: Registry = self.http.get(url).send().await?.error_for_status()?.json().await?;
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_REGISTRY_BYTES {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "registry exceeds {MAX_REGISTRY_BYTES} bytes ({len})"
+                )));
+            }
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAX_REGISTRY_BYTES {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "registry exceeds {MAX_REGISTRY_BYTES} bytes ({})",
+                bytes.len()
+            )));
+        }
+        let reg: Registry = serde_json::from_slice(&bytes)?;
+        validate_registry(&reg)?;
         Ok(reg)
     }
 
     pub fn load_registry_file(&self, path: &Path) -> Result<Registry> {
+        let len = fs::metadata(path)?.len();
+        if len as usize > MAX_REGISTRY_BYTES {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "registry exceeds {MAX_REGISTRY_BYTES} bytes ({len})"
+            )));
+        }
         let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let reg: Registry = serde_json::from_str(&raw)?;
+        validate_registry(&reg)?;
+        Ok(reg)
     }
 
     /// Loads registry from HTTP(S) URL (updating `registry.cache.json`) or from
