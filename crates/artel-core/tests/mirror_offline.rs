@@ -33,6 +33,7 @@ fn offline_mirror_export_load_and_install_verifies_sha256() {
             preserve_files: vec![],
             default_args: vec![],
             health_url: None,
+            icon: None,
             versions: vec![VersionEntry {
                 version: "1.0.0".to_string(),
                 released_at: "2026-12-22T10:00:00Z".to_string(),

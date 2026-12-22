@@ -14,6 +14,7 @@ fn sample_app(id: &str, version: &str, entry: &str, preserve_files: Vec<String>)
         preserve_files,
         default_args: vec![],
         health_url: None,
+        icon: None,
         versions: vec![VersionEntry {
             version: version.to_string(),
             released_at: "2026-12-22T00:00:00Z".to_string(),

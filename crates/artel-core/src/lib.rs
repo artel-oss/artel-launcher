@@ -61,6 +61,8 @@ pub struct AppEntry {
     pub default_args: Vec<String>,
     #[serde(default)]
     pub health_url: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub versions: Vec<VersionEntry>,
 }
 
@@ -541,6 +543,7 @@ impl LauncherCore {
                 preserve_files: app.preserve_files.clone(),
                 default_args: app.default_args.clone(),
                 health_url: app.health_url.clone(),
+                icon: app.icon.clone(),
                 versions: mirrored_versions,
             });
         }
