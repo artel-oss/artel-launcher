@@ -128,21 +128,25 @@ struct DashboardPayload {
     running_ids: Vec<String>,
     source: String,
     registry_source: String,
+    signature_verified: bool,
 }
 
 #[tauri::command]
 async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPayload, String> {
     let config = app_state.core.load_config().unwrap_or_default();
-    let (registry, source) = match app_state
+    let (registry, source, signature_verified) = match app_state
         .core
-        .load_registry_from_source(&config.registry_source)
+        .load_registry_with_meta(&config.registry_source)
         .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
+        Err(artel_core::ArtelError::InvalidSignature(msg)) => {
+            return Err(format!("Invalid registry signature: {msg}"));
+        }
         Err(_) => {
             let reg: Registry =
                 serde_json::from_str(EMBEDDED_FALLBACK_REGISTRY).map_err(|e| e.to_string())?;
-            (reg, "embedded-fallback".to_string())
+            (reg, "embedded-fallback".to_string(), false)
         }
     };
 
@@ -159,6 +163,7 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
         running_ids,
         source,
         registry_source: config.registry_source,
+        signature_verified,
     })
 }
 

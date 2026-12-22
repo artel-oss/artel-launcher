@@ -486,6 +486,17 @@ impl LauncherCore {
         pubkey: Option<&str>,
         require_signature: bool,
     ) -> Result<Registry> {
+        let (reg, _verified) =
+            self.load_registry_file_with_meta(path, pubkey, require_signature)?;
+        Ok(reg)
+    }
+
+    pub fn load_registry_file_with_meta(
+        &self,
+        path: &Path,
+        pubkey: Option<&str>,
+        require_signature: bool,
+    ) -> Result<(Registry, bool)> {
         let len = fs::metadata(path)?.len();
         if len as usize > MAX_REGISTRY_BYTES {
             return Err(ArtelError::InvalidRegistry(format!(
@@ -500,11 +511,13 @@ impl LauncherCore {
             )));
         }
 
+        let mut verified = false;
         if let Some(pk) = pubkey {
             let sig_path = PathBuf::from(format!("{}.sig", path.display()));
             if sig_path.exists() {
                 let sig_text = fs::read_to_string(&sig_path)?;
                 verify_registry_signature(&bytes, &sig_text, pk)?;
+                verified = true;
             } else if require_signature {
                 return Err(ArtelError::InvalidSignature(format!(
                     "missing signature file '{}'",
@@ -519,12 +532,18 @@ impl LauncherCore {
 
         let reg: Registry = serde_json::from_slice(&bytes)?;
         validate_registry(&reg)?;
-        Ok(reg)
+        Ok((reg, verified))
     }
 
     /// Loads registry from HTTP(S) URL (updating `registry.cache.json`) or from
     /// a local directory / SMB share / file path (resolving relative artifact paths).
     pub async fn load_registry_from_source(&self, source: &str) -> Result<(Registry, String)> {
+        let (reg, src, _verified) = self.load_registry_with_meta(source).await?;
+        Ok((reg, src))
+    }
+
+    /// Same as `load_registry_from_source`, plus whether an Ed25519 `.sig` was verified.
+    pub async fn load_registry_with_meta(&self, source: &str) -> Result<(Registry, String, bool)> {
         let trimmed = source.trim();
         if is_http_url(trimmed) {
             match self
@@ -532,6 +551,7 @@ impl LauncherCore {
                 .await
             {
                 Ok((reg, raw_bytes, sig_opt)) => {
+                    let verified = sig_opt.is_some();
                     let _ = fs::create_dir_all(&self.data_dir);
                     let tmp = self.data_dir.join("registry.cache.json.tmp");
                     if fs::write(&tmp, &raw_bytes).is_ok() {
@@ -548,17 +568,18 @@ impl LauncherCore {
                     } else {
                         let _ = fs::remove_file(sig_cache);
                     }
-                    Ok((reg, "remote".to_string()))
+                    Ok((reg, "remote".to_string(), verified))
                 }
+                Err(err @ ArtelError::InvalidSignature(_)) => Err(err),
                 Err(err) => {
                     let cache = self.registry_cache_path();
                     if cache.exists() {
-                        let reg = self.load_registry_file_verified(
+                        let (reg, verified) = self.load_registry_file_with_meta(
                             &cache,
                             DEFAULT_REGISTRY_PUBKEY,
                             false,
                         )?;
-                        Ok((reg, "cache".to_string()))
+                        Ok((reg, "cache".to_string(), verified))
                     } else {
                         Err(err)
                     }
@@ -576,8 +597,8 @@ impl LauncherCore {
                     .to_path_buf();
                 (parent, raw_path)
             };
-            let mut reg =
-                self.load_registry_file_verified(&reg_path, DEFAULT_REGISTRY_PUBKEY, false)?;
+            let (mut reg, verified) =
+                self.load_registry_file_with_meta(&reg_path, DEFAULT_REGISTRY_PUBKEY, false)?;
             for app in &mut reg.apps {
                 for ver in &mut app.versions {
                     for art in &mut ver.artifacts {
@@ -587,7 +608,7 @@ impl LauncherCore {
                     }
                 }
             }
-            Ok((reg, "local-mirror".to_string()))
+            Ok((reg, "local-mirror".to_string(), verified))
         }
     }
 
