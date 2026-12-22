@@ -1,6 +1,6 @@
 use artel_core::{
     default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore, LauncherState,
-    MirrorReport, Registry, DEFAULT_REGISTRY_URL,
+    MirrorReport, Registry, DEFAULT_LAUNCHER_UPDATE_URL, DEFAULT_REGISTRY_URL,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -8,9 +8,6 @@ use std::process::Command;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
-
-const DEFAULT_LAUNCHER_UPDATE_URL: &str =
-    "https://github.com/artel-oss/artel-launcher/releases/latest/download/latest.json";
 
 #[derive(Serialize)]
 struct LauncherUpdateInfo {

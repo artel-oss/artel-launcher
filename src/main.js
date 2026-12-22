@@ -127,7 +127,8 @@ async function openSettings() {
         destDir,
         latestOnly: latestOnlyChk.checked,
       });
-      const msg = `Exported ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts) -> ${rep.manifest_path}`;
+      const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
+      const msg = `Exported ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
       mirrorStatus.textContent = msg;
       setStatus(msg);
     });
