@@ -128,6 +128,25 @@ pub struct MirrorReport {
     pub manifest_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStorageEntry {
+    pub id: String,
+    pub size_bytes: u64,
+    pub versions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageInfo {
+    pub data_dir: String,
+    pub apps_dir: String,
+    pub staging_dir: String,
+    pub config_path: String,
+    pub cache_path: String,
+    pub staging_bytes: u64,
+    pub total_apps_bytes: u64,
+    pub apps: Vec<AppStorageEntry>,
+}
+
 pub fn is_http_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
@@ -752,6 +771,58 @@ impl LauncherCore {
         Ok(())
     }
 
+    pub fn storage_info(&self) -> Result<StorageInfo> {
+        let apps_dir = self.apps_dir();
+        let staging_dir = self.staging_dir();
+        let staging_bytes = dir_size(&staging_dir);
+        let mut apps = Vec::new();
+        let mut total_apps_bytes = 0u64;
+
+        if apps_dir.exists() {
+            for entry in fs::read_dir(&apps_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().to_string();
+                let size_bytes = dir_size(&path);
+                let versions = fs::read_dir(&path)
+                    .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).count())
+                    .unwrap_or(0);
+                total_apps_bytes += size_bytes;
+                apps.push(AppStorageEntry {
+                    id,
+                    size_bytes,
+                    versions,
+                });
+            }
+        }
+        apps.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+
+        Ok(StorageInfo {
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+            apps_dir: apps_dir.to_string_lossy().to_string(),
+            staging_dir: staging_dir.to_string_lossy().to_string(),
+            config_path: self.config_path().to_string_lossy().to_string(),
+            cache_path: self.registry_cache_path().to_string_lossy().to_string(),
+            staging_bytes,
+            total_apps_bytes,
+            apps,
+        })
+    }
+
+    pub fn clear_staging(&self) -> Result<u64> {
+        let staging = self.staging_dir();
+        if !staging.exists() {
+            return Ok(0);
+        }
+        let freed = dir_size(&staging);
+        fs::remove_dir_all(&staging)?;
+        fs::create_dir_all(&staging)?;
+        Ok(freed)
+    }
+
     async fn download_file<F>(
         &self,
         url: &str,
@@ -844,6 +915,24 @@ fn copy_preserved_files(from: &Path, to: &Path, files: &[String]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn dir_size(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
 }
 
 fn artifact_filename(url: &str, app_id: &str, version: &str, kind: &ArtifactType) -> String {
