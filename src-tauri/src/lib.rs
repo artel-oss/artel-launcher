@@ -33,6 +33,25 @@ fn resolve_updater_endpoint(registry_source: &str) -> String {
     DEFAULT_LAUNCHER_UPDATE_URL.to_string()
 }
 
+#[derive(Serialize)]
+struct LauncherInfo {
+    version: String,
+    os: String,
+    arch: String,
+    updater_endpoint: String,
+}
+
+#[tauri::command]
+fn get_launcher_info(handle: AppHandle, app_state: State<'_, AppState>) -> LauncherInfo {
+    let config = app_state.core.load_config().unwrap_or_default();
+    LauncherInfo {
+        version: handle.package_info().version.to_string(),
+        os: artel_core::current_os().to_string(),
+        arch: artel_core::current_arch().to_string(),
+        updater_endpoint: resolve_updater_endpoint(&config.registry_source),
+    }
+}
+
 #[tauri::command]
 async fn check_launcher_update(
     handle: AppHandle,
@@ -390,6 +409,7 @@ pub fn run() {
             get_storage_info,
             clear_staging_cache,
             open_path,
+            get_launcher_info,
             check_launcher_update,
             install_launcher_update,
             install_app,

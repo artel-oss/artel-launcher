@@ -61,9 +61,16 @@ async function openSettings(activeTab = "sources") {
   } catch (_) {}
 
   let storage = null;
+  let launcherInfo = null;
   if (activeTab === "storage") {
     try {
       storage = await invoke("get_storage_info");
+    } catch (err) {
+      setStatus(`Error: ${err}`, true);
+    }
+  } else if (activeTab === "updates") {
+    try {
+      launcherInfo = await invoke("get_launcher_info");
     } catch (err) {
       setStatus(`Error: ${err}`, true);
     }
@@ -73,7 +80,7 @@ async function openSettings(activeTab = "sources") {
     <div class="modal-header">
       <div class="modal-head-left">
         <h2>Settings</h2>
-        <p class="modal-sub">Sources, offline mirror & local storage</p>
+        <p class="modal-sub">Sources, storage & launcher updates</p>
       </div>
       <div class="modal-head-actions">
         <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
@@ -82,6 +89,7 @@ async function openSettings(activeTab = "sources") {
     <div class="modal-tabs">
       <button class="tab ${activeTab === "sources" ? "active" : ""}" data-stab="sources">Sources</button>
       <button class="tab ${activeTab === "storage" ? "active" : ""}" data-stab="storage">Storage</button>
+      <button class="tab ${activeTab === "updates" ? "active" : ""}" data-stab="updates">Updates</button>
     </div>
     <div id="settingsBody" class="modal-body"></div>
   `;
@@ -222,6 +230,52 @@ async function openSettings(activeTab = "sources") {
         storageStatus.textContent = msg;
         setStatus(msg);
         body.querySelector("#stagingSizeVal").textContent = "0 B";
+      });
+    };
+  } else if (activeTab === "updates") {
+    body.innerHTML = `
+      <div class="kv-table">
+        <div class="kv-row"><span class="kv-key">Launcher version</span><span class="kv-val">v${escapeHtml(launcherInfo?.version || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">Platform</span><span class="kv-val">${escapeHtml(launcherInfo ? `${launcherInfo.os}-${launcherInfo.arch}` : "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">Update endpoint</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(launcherInfo?.updater_endpoint || "-")}</span></div>
+      </div>
+      <div class="actions">
+        <button id="checkUpdBtn" class="btn btn-primary">Check for updates</button>
+        <button id="installUpdBtn" class="btn" hidden>Install update</button>
+      </div>
+      <div id="updStatus" class="hint"></div>
+    `;
+
+    const checkBtn = body.querySelector("#checkUpdBtn");
+    const installBtn = body.querySelector("#installUpdBtn");
+    const updStatus = body.querySelector("#updStatus");
+
+    checkBtn.onclick = async () => {
+      updStatus.textContent = "Checking for updates...";
+      installBtn.hidden = true;
+      await runAction("Checking launcher updates...", checkBtn, async () => {
+        try {
+          const info = await invoke("check_launcher_update");
+          if (info?.available && info.version) {
+            updStatus.textContent = `Update available: v${info.version} (current v${info.current_version}).`;
+            installBtn.textContent = `Install v${info.version}`;
+            installBtn.hidden = false;
+            launcherUpdateBtn.textContent = `Update launcher ${info.version}`;
+            launcherUpdateBtn.hidden = false;
+          } else {
+            updStatus.textContent = `Up to date (v${info?.current_version || launcherInfo?.version || "-"}).`;
+          }
+        } catch (err) {
+          updStatus.textContent = `Check failed: ${err}`;
+          throw err;
+        }
+      });
+    };
+
+    installBtn.onclick = async () => {
+      updStatus.textContent = "Downloading signed launcher update...";
+      await runAction("Downloading signed launcher update...", installBtn, async () => {
+        await invoke("install_launcher_update");
       });
     };
   }
