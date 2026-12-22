@@ -1,16 +1,15 @@
 use artel_core::{default_data_dir, AppEntry, InstalledApp, LauncherCore, LauncherState, Registry};
 use serde::Serialize;
-use std::path::PathBuf;
 use std::time::Duration;
 use tauri::State;
 
 const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
+const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.example.json");
 
 struct AppState {
     core: LauncherCore,
     registry_url: String,
-    fallback_registry: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -26,11 +25,9 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
     let (registry, source) = match app_state.core.fetch_registry(&app_state.registry_url).await {
         Ok(reg) => (reg, "remote".to_string()),
         Err(_) => {
-            let reg = app_state
-                .core
-                .load_registry_file(&app_state.fallback_registry)
-                .map_err(|e| e.to_string())?;
-            (reg, "local-fallback".to_string())
+            let reg: Registry =
+                serde_json::from_str(EMBEDDED_FALLBACK_REGISTRY).map_err(|e| e.to_string())?;
+            (reg, "embedded-fallback".to_string())
         }
     };
 
@@ -107,7 +104,6 @@ pub fn run() {
     let state = AppState {
         core: LauncherCore::new(default_data_dir()),
         registry_url: DEFAULT_REGISTRY_URL.to_string(),
-        fallback_registry: PathBuf::from("../registry/registry.example.json"),
     };
 
     tauri::Builder::default()
