@@ -325,6 +325,7 @@ impl LauncherCore {
         registry: &Registry,
         dest_dir: &Path,
         latest_only: bool,
+        current_os_only: bool,
         mut on_progress: F,
     ) -> Result<MirrorReport>
     where
@@ -332,6 +333,22 @@ impl LauncherCore {
     {
         let staging_root = dest_dir.join(".staging");
         fs::create_dir_all(&staging_root)?;
+
+        // Pre-count total artifacts so UI can display [i/N] progress clearly
+        let mut total_count = 0usize;
+        for app in &registry.apps {
+            let take_n = if latest_only { 1 } else { app.versions.len() };
+            for ver in app.versions.iter().take(take_n) {
+                for art in &ver.artifacts {
+                    if !current_os_only
+                        || (art.os == current_os() && art.arch == current_arch())
+                        || (art.os == "any" && art.arch == "any")
+                    {
+                        total_count += 1;
+                    }
+                }
+            }
+        }
 
         let mut mirrored_apps = Vec::new();
         let mut artifacts_exported = 0usize;
@@ -347,15 +364,23 @@ impl LauncherCore {
             for ver in iter {
                 let mut mirrored_artifacts = Vec::new();
                 for art in &ver.artifacts {
+                    if current_os_only
+                        && !(art.os == current_os() && art.arch == current_arch())
+                        && !(art.os == "any" && art.arch == "any")
+                    {
+                        continue;
+                    }
+                    let idx = artifacts_exported + 1;
                     let filename = artifact_filename(&art.url, &app.id, &ver.version, &art.kind);
                     let rel_path = format!("artifacts/{}/{}/{}", app.id, ver.version, filename);
                     let final_path = dest_dir.join(&rel_path);
-                    let stage_path = staging_root.join(format!("{}-{}-{}", app.id, ver.version, filename));
+                    let stage_path =
+                        staging_root.join(format!("{}-{}-{}", app.id, ver.version, filename));
 
                     let size_now = if final_path.exists() {
                         fs::metadata(&final_path)?.len()
                     } else {
-                        let label = format!("{} {}", app.id, ver.version);
+                        let label = format!("[{idx}/{total_count}] {} {}", app.id, ver.version);
                         self.download_file(&art.url, &stage_path, art.size, &mut |done, total| {
                             on_progress(label.clone(), done, total);
                         })
