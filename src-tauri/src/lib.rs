@@ -1,6 +1,6 @@
 use artel_core::{
     default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore, LauncherState,
-    MirrorReport, Registry, DEFAULT_LAUNCHER_UPDATE_URL, DEFAULT_REGISTRY_URL,
+    MirrorReport, Registry, StorageInfo, DEFAULT_LAUNCHER_UPDATE_URL, DEFAULT_REGISTRY_URL,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -31,6 +31,25 @@ fn resolve_updater_endpoint(registry_source: &str) -> String {
         return format!("{base}/launcher/latest.json");
     }
     DEFAULT_LAUNCHER_UPDATE_URL.to_string()
+}
+
+#[derive(Serialize)]
+struct LauncherInfo {
+    version: String,
+    os: String,
+    arch: String,
+    updater_endpoint: String,
+}
+
+#[tauri::command]
+fn get_launcher_info(handle: AppHandle, app_state: State<'_, AppState>) -> LauncherInfo {
+    let config = app_state.core.load_config().unwrap_or_default();
+    LauncherInfo {
+        version: handle.package_info().version.to_string(),
+        os: artel_core::current_os().to_string(),
+        arch: artel_core::current_arch().to_string(),
+        updater_endpoint: resolve_updater_endpoint(&config.registry_source),
+    }
 }
 
 #[tauri::command]
@@ -335,6 +354,44 @@ fn set_launch_args(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn get_storage_info(app_state: State<'_, AppState>) -> Result<StorageInfo, String> {
+    app_state.core.storage_info().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_staging_cache(app_state: State<'_, AppState>) -> Result<u64, String> {
+    app_state.core.clear_staging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let target = PathBuf::from(path.trim());
+    if !target.exists() {
+        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer")
+            .arg(&target)
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    Command::new("open")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    Command::new("xdg-open")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState {
@@ -349,6 +406,10 @@ pub fn run() {
             get_config,
             set_registry_source,
             export_mirror,
+            get_storage_info,
+            clear_staging_cache,
+            open_path,
+            get_launcher_info,
             check_launcher_update,
             install_launcher_update,
             install_app,

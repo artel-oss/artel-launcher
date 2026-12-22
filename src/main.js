@@ -46,24 +46,62 @@ function attachProgressListener() {
   });
 }
 
-async function openSettings() {
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function openSettings(activeTab = "sources") {
   let currentSource = dashboard?.registry_source || "";
   try {
     const cfg = await invoke("get_config");
     currentSource = cfg.registry_source || currentSource;
   } catch (_) {}
 
+  let storage = null;
+  let launcherInfo = null;
+  if (activeTab === "storage") {
+    try {
+      storage = await invoke("get_storage_info");
+    } catch (err) {
+      setStatus(`Error: ${err}`, true);
+    }
+  } else if (activeTab === "updates") {
+    try {
+      launcherInfo = await invoke("get_launcher_info");
+    } catch (err) {
+      setStatus(`Error: ${err}`, true);
+    }
+  }
+
   modalEl.innerHTML = `
     <div class="modal-header">
       <div class="modal-head-left">
-        <h2>Settings · Sources</h2>
-        <p class="modal-sub">Custom registry URL or offline local/SMB mirror folder</p>
+        <h2>Settings</h2>
+        <p class="modal-sub">Sources, storage & launcher updates</p>
       </div>
       <div class="modal-head-actions">
         <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
       </div>
     </div>
-    <div class="modal-body">
+    <div class="modal-tabs">
+      <button class="tab ${activeTab === "sources" ? "active" : ""}" data-stab="sources">Sources</button>
+      <button class="tab ${activeTab === "storage" ? "active" : ""}" data-stab="storage">Storage</button>
+      <button class="tab ${activeTab === "updates" ? "active" : ""}" data-stab="updates">Updates</button>
+    </div>
+    <div id="settingsBody" class="modal-body"></div>
+  `;
+
+  modalEl.querySelector("#modalClose").onclick = () => modalEl.close();
+  modalEl.querySelectorAll("[data-stab]").forEach((t) => {
+    t.onclick = () => openSettings(t.dataset.stab);
+  });
+
+  const body = modalEl.querySelector("#settingsBody");
+  if (activeTab === "sources") {
+    body.innerHTML = `
       <label class="form-label">
         <span>Registry source (HTTPS URL or folder path)</span>
         <input id="sourceInput" value="${escapeHtml(currentSource)}" placeholder="https://... or \\\\server\\share\\artel or D:\\artel-mirror" />
@@ -93,62 +131,158 @@ async function openSettings() {
         <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
       </div>
       <div id="mirrorStatus" class="hint"></div>
-    </div>
-  `;
+    `;
 
-  modalEl.querySelector("#modalClose").onclick = () => modalEl.close();
-  const sourceInput = modalEl.querySelector("#sourceInput");
-  const mirrorDirInput = modalEl.querySelector("#mirrorDirInput");
-  const latestOnlyChk = modalEl.querySelector("#latestOnlyChk");
-  const currentOsOnlyChk = modalEl.querySelector("#currentOsOnlyChk");
-  const mirrorStatus = modalEl.querySelector("#mirrorStatus");
-  const mirrorProgressWrap = modalEl.querySelector("#mirrorProgressWrap");
-  const mirrorProgressFill = modalEl.querySelector("#mirrorProgressFill");
-  const saveBtn = modalEl.querySelector("#saveSourceBtn");
-  const resetBtn = modalEl.querySelector("#resetSourceBtn");
-  const exportBtn = modalEl.querySelector("#exportMirrorBtn");
+    const sourceInput = body.querySelector("#sourceInput");
+    const mirrorDirInput = body.querySelector("#mirrorDirInput");
+    const latestOnlyChk = body.querySelector("#latestOnlyChk");
+    const currentOsOnlyChk = body.querySelector("#currentOsOnlyChk");
+    const mirrorStatus = body.querySelector("#mirrorStatus");
+    const mirrorProgressWrap = body.querySelector("#mirrorProgressWrap");
+    const mirrorProgressFill = body.querySelector("#mirrorProgressFill");
+    const saveBtn = body.querySelector("#saveSourceBtn");
+    const resetBtn = body.querySelector("#resetSourceBtn");
+    const exportBtn = body.querySelector("#exportMirrorBtn");
 
-  saveBtn.onclick = async () => {
-    await runAction("Saving registry source...", saveBtn, async () => {
-      await invoke("set_registry_source", { source: sourceInput.value });
-      modalEl.close();
-      await loadDashboard();
-    });
-  };
-  resetBtn.onclick = async () => {
-    await runAction("Resetting registry source...", resetBtn, async () => {
-      await invoke("set_registry_source", { source: "" });
-      modalEl.close();
-      await loadDashboard();
-    });
-  };
-  exportBtn.onclick = async () => {
-    const destDir = mirrorDirInput.value.trim();
-    if (!destDir) {
-      mirrorStatus.textContent = "Enter a destination folder path.";
-      return;
-    }
-    mirrorProgressWrap.hidden = false;
-    mirrorProgressFill.style.width = "0%";
-    mirrorStatus.textContent = "Starting export...";
-    await runAction("Exporting offline mirror...", exportBtn, async () => {
-      try {
-        const rep = await invoke("export_mirror", {
-          destDir,
-          latestOnly: latestOnlyChk.checked,
-          currentOsOnly: currentOsOnlyChk.checked,
-        });
-        mirrorProgressFill.style.width = "100%";
-        const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
-        const msg = `Done: ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
-        mirrorStatus.textContent = msg;
-        setStatus(msg);
-      } catch (err) {
-        mirrorStatus.textContent = `Error: ${err}`;
-        throw err;
+    saveBtn.onclick = async () => {
+      await runAction("Saving registry source...", saveBtn, async () => {
+        await invoke("set_registry_source", { source: sourceInput.value });
+        modalEl.close();
+        await loadDashboard();
+      });
+    };
+    resetBtn.onclick = async () => {
+      await runAction("Resetting registry source...", resetBtn, async () => {
+        await invoke("set_registry_source", { source: "" });
+        modalEl.close();
+        await loadDashboard();
+      });
+    };
+    exportBtn.onclick = async () => {
+      const destDir = mirrorDirInput.value.trim();
+      if (!destDir) {
+        mirrorStatus.textContent = "Enter a destination folder path.";
+        return;
       }
-    });
-  };
+      mirrorProgressWrap.hidden = false;
+      mirrorProgressFill.style.width = "0%";
+      mirrorStatus.textContent = "Starting export...";
+      await runAction("Exporting offline mirror...", exportBtn, async () => {
+        try {
+          const rep = await invoke("export_mirror", {
+            destDir,
+            latestOnly: latestOnlyChk.checked,
+            currentOsOnly: currentOsOnlyChk.checked,
+          });
+          mirrorProgressFill.style.width = "100%";
+          const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
+          const msg = `Done: ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
+          mirrorStatus.textContent = msg;
+          setStatus(msg);
+        } catch (err) {
+          mirrorStatus.textContent = `Error: ${err}`;
+          throw err;
+        }
+      });
+    };
+  } else if (activeTab === "storage") {
+    const appsRows = storage?.apps?.length
+      ? storage.apps
+          .map(
+            (a) =>
+              `<div class="kv-row"><span class="kv-key">${escapeHtml(a.id)} (${a.versions} ver)</span><span class="kv-val">${formatBytes(a.size_bytes)}</span></div>`
+          )
+          .join("")
+      : `<div class="hint">No installed apps on disk yet.</div>`;
+
+    body.innerHTML = `
+      <div class="kv-table">
+        <div class="kv-row"><span class="kv-key">Installed apps total</span><span class="kv-val">${formatBytes(storage?.total_apps_bytes || 0)}</span></div>
+        <div class="kv-row"><span class="kv-key">Staging cache</span><span class="kv-val" id="stagingSizeVal">${formatBytes(storage?.staging_bytes || 0)}</span></div>
+      </div>
+      <div class="actions">
+        <button id="openAppsBtn" class="btn">Open apps folder</button>
+        <button id="openDataBtn" class="btn">Open config folder</button>
+        <button id="clearCacheBtn" class="btn btn-danger">Clear staging cache</button>
+      </div>
+      <div id="storageStatus" class="hint"></div>
+      <div class="kv-table">
+        <div class="kv-row"><span class="kv-key">Apps dir</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.apps_dir || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">Config file</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.config_path || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">Registry cache</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.cache_path || "-")}</span></div>
+      </div>
+      <h3 class="section-title" style="margin:0">Space used by apps</h3>
+      <div class="kv-table">${appsRows}</div>
+    `;
+
+    const storageStatus = body.querySelector("#storageStatus");
+    body.querySelector("#openAppsBtn").onclick = () => {
+      if (storage?.apps_dir) invoke("open_path", { path: storage.apps_dir });
+    };
+    body.querySelector("#openDataBtn").onclick = () => {
+      if (storage?.data_dir) invoke("open_path", { path: storage.data_dir });
+    };
+    const clearBtn = body.querySelector("#clearCacheBtn");
+    clearBtn.onclick = async () => {
+      await runAction("Clearing staging cache...", clearBtn, async () => {
+        const freed = await invoke("clear_staging_cache");
+        const msg = `Cleared staging cache (${formatBytes(freed)} freed).`;
+        storageStatus.textContent = msg;
+        setStatus(msg);
+        body.querySelector("#stagingSizeVal").textContent = "0 B";
+      });
+    };
+  } else if (activeTab === "updates") {
+    body.innerHTML = `
+      <div class="kv-table">
+        <div class="kv-row"><span class="kv-key">Launcher version</span><span class="kv-val">v${escapeHtml(launcherInfo?.version || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">Platform</span><span class="kv-val">${escapeHtml(launcherInfo ? `${launcherInfo.os}-${launcherInfo.arch}` : "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">Update endpoint</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(launcherInfo?.updater_endpoint || "-")}</span></div>
+      </div>
+      <div class="actions">
+        <button id="checkUpdBtn" class="btn btn-primary">Check for updates</button>
+        <button id="installUpdBtn" class="btn" hidden>Install update</button>
+      </div>
+      <div id="updStatus" class="hint"></div>
+    `;
+
+    const checkBtn = body.querySelector("#checkUpdBtn");
+    const installBtn = body.querySelector("#installUpdBtn");
+    const updStatus = body.querySelector("#updStatus");
+
+    checkBtn.onclick = async () => {
+      updStatus.textContent = "Checking for updates...";
+      installBtn.hidden = true;
+      await runAction("Checking launcher updates...", checkBtn, async () => {
+        try {
+          const info = await invoke("check_launcher_update");
+          if (info?.available && info.version) {
+            const msg = `Update available: v${info.version} (current v${info.current_version}).`;
+            updStatus.textContent = msg;
+            setStatus(msg);
+            installBtn.textContent = `Install v${info.version}`;
+            installBtn.hidden = false;
+            launcherUpdateBtn.textContent = `Update launcher ${info.version}`;
+            launcherUpdateBtn.hidden = false;
+          } else {
+            const msg = `Up to date (v${info?.current_version || launcherInfo?.version || "-"}).`;
+            updStatus.textContent = msg;
+            setStatus(msg);
+          }
+        } catch (err) {
+          updStatus.textContent = `Check failed: ${err}`;
+          throw err;
+        }
+      });
+    };
+
+    installBtn.onclick = async () => {
+      updStatus.textContent = "Downloading signed launcher update...";
+      await runAction("Downloading signed launcher update...", installBtn, async () => {
+        await invoke("install_launcher_update");
+      });
+    };
+  }
 
   if (!modalEl.open) modalEl.showModal();
 }
@@ -190,7 +324,7 @@ const launcherUpdateBtn = document.getElementById("launcherUpdateBtn");
 const modalEl = document.getElementById("modal");
 
 refreshBtn.onclick = loadDashboard;
-settingsBtn.onclick = openSettings;
+settingsBtn.onclick = () => openSettings("sources");
 launcherUpdateBtn.onclick = async () => {
   await runAction("Downloading signed launcher update...", launcherUpdateBtn, async () => {
     await invoke("install_launcher_update");
@@ -617,7 +751,11 @@ function renderMarkdown(md) {
       closeList();
       continue;
     }
-    if (line.startsWith("### ")) {
+    if (line === "---" || line === "***") {
+      flushPara();
+      closeList();
+      out.push('<hr class="divider" />');
+    } else if (line.startsWith("### ")) {
       flushPara();
       closeList();
       out.push(`<h4>${inline(line.slice(4))}</h4>`);

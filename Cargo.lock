@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "artel-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs 5.0.1",
  "flate2",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "artel-launcher"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "artel-core",
  "serde",
