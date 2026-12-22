@@ -1,4 +1,12 @@
-const invoke = window.__TAURI__?.core?.invoke;
+function getInvoke() {
+  return window.__TAURI__?.core?.invoke;
+}
+
+const invoke = (...args) => {
+  const fn = getInvoke();
+  if (!fn) return Promise.reject(new Error("Tauri API unavailable"));
+  return fn(...args);
+};
 
 let dashboard = null;
 let currentTab = "all";
@@ -27,8 +35,8 @@ document.querySelectorAll(".tab").forEach((btn) => {
 });
 
 async function loadDashboard() {
-  if (!invoke) {
-    statusEl.textContent = "Run inside Tauri runtime (cargo/tauri dev).";
+  if (!getInvoke()) {
+    statusEl.textContent = "Run inside Tauri runtime (withGlobalTauri missing).";
     return;
   }
   statusEl.textContent = "Loading registry...";
