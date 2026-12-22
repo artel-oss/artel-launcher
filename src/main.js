@@ -16,10 +16,7 @@ const gridEl = document.getElementById("grid");
 const statusEl = document.getElementById("statusBar");
 const refreshBtn = document.getElementById("refreshBtn");
 const modalEl = document.getElementById("modal");
-const modalTitleEl = document.getElementById("modalTitle");
-const modalBodyEl = document.getElementById("modalBody");
 
-document.getElementById("modalClose").onclick = () => modalEl.close();
 refreshBtn.onclick = loadDashboard;
 document.getElementById("search").oninput = (e) => {
   query = e.target.value.trim().toLowerCase();
@@ -133,6 +130,7 @@ function render() {
     `;
 
     const actions = card.querySelector(".actions");
+    actions.onclick = (e) => e.stopPropagation();
     if (!inst) {
       const b = button("Install", "btn btn-primary", async () => {
         await runAction(`Installing ${app.name} ${latest.version}...`, b, async () => {
@@ -170,83 +168,199 @@ function render() {
       }
     }
 
-    card.querySelector("[data-menu]").onclick = () => openDetails(app, inst);
+    card.onclick = () => openDetails(app, inst);
+    card.querySelector("[data-menu]").onclick = (e) => {
+      e.stopPropagation();
+      openDetails(app, inst);
+    };
     gridEl.appendChild(card);
   }
 }
 
-function openDetails(app, inst) {
-  modalTitleEl.textContent = app.name;
+function formatDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+}
+
+function openDetails(app, inst, activeTab = "overview") {
+  const latest = app.versions[0];
+  const running = new Set(dashboard?.running_ids || []);
+  const isRunning = running.has(app.id);
+  const hasUpdate = inst && latest && inst.current_version !== latest.version;
   const repoUrl = `https://github.com/${app.repo}`;
+  const releasesUrl = `${repoUrl}/releases`;
+  let selectedVer = latest?.version || "";
 
-  modalBodyEl.innerHTML = `
-    <div><strong>Repository:</strong> <a class="repo-link" href="${escapeHtml(repoUrl)}" target="_blank" rel="noreferrer">${escapeHtml(app.repo)}</a></div>
-    <label>Choose version
-      <select id="verSelect">
-        ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}">${escapeHtml(v.version)}</option>`).join("")}
-      </select>
-    </label>
-    <div><strong>Release notes (<span id="notesVer"></span>):</strong></div>
-    <div id="notesBox" class="notes-box"></div>
-    <button id="installVerBtn" class="btn btn-primary">Install selected version</button>
-    ${
-      inst
-        ? `
-      <label>Launch options
-        <input id="argsInput" value="${escapeHtml(inst.launch_args || "")}" placeholder='--flag "value"' />
-      </label>
-      <div class="actions">
-        <button id="saveArgsBtn" class="btn">Save options</button>
-        <button id="uninstallBtn" class="btn btn-danger">Uninstall</button>
+  const draw = () => {
+    const selected = app.versions.find((v) => v.version === selectedVer) || latest;
+    const size = formatSize(selected) || "-";
+
+    modalEl.innerHTML = `
+      <div class="modal-header">
+        <div class="modal-head-left">
+          <h2>${escapeHtml(app.name)}</h2>
+          <p class="modal-sub">${escapeHtml(app.tagline)}</p>
+        </div>
+        <div class="modal-head-actions">
+          <div id="headPrimary" class="actions"></div>
+          <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
+        </div>
       </div>
-    `
-        : ""
-    }
-  `;
+      <div class="modal-tabs">
+        <button class="tab ${activeTab === "overview" ? "active" : ""}" data-mtab="overview">Overview</button>
+        <button class="tab ${activeTab === "notes" ? "active" : ""}" data-mtab="notes">Release notes</button>
+        ${inst ? `<button class="tab ${activeTab === "manage" ? "active" : ""}" data-mtab="manage">Manage</button>` : ""}
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <a class="btn btn-sm btn-link" href="${escapeHtml(repoUrl)}" target="_blank" rel="noreferrer">Source code</a>
+        <a class="btn btn-sm btn-link" href="${escapeHtml(releasesUrl)}" target="_blank" rel="noreferrer">All releases</a>
+        <span class="spacer"></span>
+        <span class="status-text">${escapeHtml(app.repo)}</span>
+      </div>
+    `;
 
-  const verSelect = modalBodyEl.querySelector("#verSelect");
-  const notesVer = modalBodyEl.querySelector("#notesVer");
-  const notesBox = modalBodyEl.querySelector("#notesBox");
-
-  const updateNotes = () => {
-    const selected = app.versions.find((v) => v.version === verSelect.value) || app.versions[0];
-    notesVer.textContent = selected?.version || "-";
-    notesBox.innerHTML = renderMarkdown(selected?.notes || "No release notes.");
-  };
-  verSelect.onchange = updateNotes;
-  updateNotes();
-
-  const installVerBtn = modalBodyEl.querySelector("#installVerBtn");
-  installVerBtn.onclick = async () => {
-    const ver = verSelect.value;
-    await runAction(`Installing ${app.name} ${ver}...`, installVerBtn, async () => {
-      await invoke("install_app", { app, version: ver });
-      modalEl.close();
-      await loadDashboard();
+    modalEl.querySelector("#modalClose").onclick = () => modalEl.close();
+    modalEl.querySelectorAll("[data-mtab]").forEach((t) => {
+      t.onclick = () => {
+        activeTab = t.dataset.mtab;
+        draw();
+      };
     });
+
+    const headPrimary = modalEl.querySelector("#headPrimary");
+    if (!inst) {
+      const btn = button(`Install ${selected?.version || ""}`, "btn btn-primary btn-sm", async () => {
+        await runAction(`Installing ${app.name} ${selected.version}...`, btn, async () => {
+          await invoke("install_app", { app, version: selected.version });
+          modalEl.close();
+          await loadDashboard();
+        });
+      });
+      headPrimary.appendChild(btn);
+    } else {
+      if (isRunning) {
+        const stopBtn = button("Stop", "btn btn-danger btn-sm", async () => {
+          await runAction(`Stopping ${app.name}...`, stopBtn, async () => {
+            await invoke("stop_app", { appId: app.id });
+            modalEl.close();
+            await loadDashboard();
+          });
+        });
+        headPrimary.appendChild(stopBtn);
+      } else {
+        const openBtn = button("Open", "btn btn-primary btn-sm", async () => {
+          await runAction(`Starting ${app.name}...`, openBtn, async () => {
+            await invoke("launch_app", { appId: app.id, defaultArgs: app.default_args || [] });
+            modalEl.close();
+            await loadDashboard();
+          });
+        });
+        headPrimary.appendChild(openBtn);
+      }
+      if (hasUpdate) {
+        const updBtn = button(`Update to ${latest.version}`, "btn btn-sm", async () => {
+          await runAction(`Updating ${app.name} to ${latest.version}...`, updBtn, async () => {
+            await invoke("install_app", { app, version: latest.version });
+            modalEl.close();
+            await loadDashboard();
+          });
+        });
+        headPrimary.appendChild(updBtn);
+      }
+    }
+
+    const body = modalEl.querySelector("#modalBody");
+    if (activeTab === "overview") {
+      body.innerHTML = `
+        <div class="overview-grid">
+          <div>
+            <h3 class="section-title">About this app</h3>
+            <p class="card-sub" style="margin-bottom:14px">${escapeHtml(app.tagline)}</p>
+            <h3 class="section-title">What's new in ${escapeHtml(selected?.version || "-")}</h3>
+            <p class="notes-date">${selected?.released_at ? `Released ${escapeHtml(formatDate(selected.released_at))}` : ""}</p>
+            <div class="notes-box">${renderMarkdown(selected?.notes || "No notes published with this release.")}</div>
+          </div>
+          <div>
+            <h3 class="section-title">Installation</h3>
+            <div class="kv-table">
+              <div class="kv-row"><span class="kv-key">Installed</span><span class="kv-val">${escapeHtml(inst?.current_version || "Not installed")}</span></div>
+              <div class="kv-row"><span class="kv-key">Available</span><span class="kv-val">${escapeHtml(latest?.version || "-")}</span></div>
+              <div class="kv-row"><span class="kv-key">Runtime</span><span class="kv-val">${escapeHtml(app.runtime)}</span></div>
+              <div class="kv-row"><span class="kv-key">App size</span><span class="kv-val">${escapeHtml(size)}</span></div>
+              <div class="kv-row">
+                <span class="kv-key">Choose version</span>
+                <select id="verSelect">
+                  ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`).join("")}
+                </select>
+              </div>
+              <button id="installVerBtn" class="btn btn-primary">Install ${escapeHtml(selected?.version || "")}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      body.querySelector("#verSelect").onchange = (e) => {
+        selectedVer = e.target.value;
+        draw();
+      };
+      const installVerBtn = body.querySelector("#installVerBtn");
+      installVerBtn.onclick = async () => {
+        await runAction(`Installing ${app.name} ${selectedVer}...`, installVerBtn, async () => {
+          await invoke("install_app", { app, version: selectedVer });
+          modalEl.close();
+          await loadDashboard();
+        });
+      };
+    } else if (activeTab === "notes") {
+      body.innerHTML = `
+        <div class="kv-row">
+          <h3 class="section-title" style="margin:0">Release notes · ${escapeHtml(selected?.version || "-")}</h3>
+          <select id="verSelect">
+            ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`).join("")}
+          </select>
+        </div>
+        <p class="notes-date">${selected?.released_at ? `Released ${escapeHtml(formatDate(selected.released_at))}` : ""}</p>
+        <div class="notes-box tall">${renderMarkdown(selected?.notes || "No notes published with this release.")}</div>
+      `;
+      body.querySelector("#verSelect").onchange = (e) => {
+        selectedVer = e.target.value;
+        draw();
+      };
+    } else if (activeTab === "manage" && inst) {
+      body.innerHTML = `
+        <label>
+          <span class="section-title">Launch options</span>
+          <input id="argsInput" value="${escapeHtml(inst.launch_args || "")}" placeholder='--flag "value"' />
+        </label>
+        <div class="actions">
+          <button id="saveArgsBtn" class="btn btn-primary">Save options</button>
+          <button id="uninstallBtn" class="btn btn-danger">Uninstall</button>
+        </div>
+      `;
+      const saveBtn = body.querySelector("#saveArgsBtn");
+      saveBtn.onclick = async () => {
+        const args = body.querySelector("#argsInput").value;
+        await runAction("Saving launch options...", saveBtn, async () => {
+          await invoke("set_launch_args", { appId: app.id, args });
+          modalEl.close();
+          await loadDashboard();
+        });
+      };
+      const uninstallBtn = body.querySelector("#uninstallBtn");
+      uninstallBtn.onclick = async () => {
+        await runAction(`Uninstalling ${app.name}...`, uninstallBtn, async () => {
+          await invoke("uninstall_app", { appId: app.id });
+          modalEl.close();
+          await loadDashboard();
+        });
+      };
+    }
   };
 
-  if (inst) {
-    const saveBtn = modalBodyEl.querySelector("#saveArgsBtn");
-    saveBtn.onclick = async () => {
-      const args = modalBodyEl.querySelector("#argsInput").value;
-      await runAction(`Saving launch options...`, saveBtn, async () => {
-        await invoke("set_launch_args", { appId: app.id, args });
-        modalEl.close();
-        await loadDashboard();
-      });
-    };
-    const uninstallBtn = modalBodyEl.querySelector("#uninstallBtn");
-    uninstallBtn.onclick = async () => {
-      await runAction(`Uninstalling ${app.name}...`, uninstallBtn, async () => {
-        await invoke("uninstall_app", { appId: app.id });
-        modalEl.close();
-        await loadDashboard();
-      });
-    };
-  }
-
-  modalEl.showModal();
+  draw();
+  if (!modalEl.open) modalEl.showModal();
 }
 
 function renderMarkdown(md) {
