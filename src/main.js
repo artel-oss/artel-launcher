@@ -169,10 +169,32 @@ const gridEl = document.getElementById("grid");
 const statusEl = document.getElementById("statusBar");
 const refreshBtn = document.getElementById("refreshBtn");
 const settingsBtn = document.getElementById("settingsBtn");
+const launcherUpdateBtn = document.getElementById("launcherUpdateBtn");
 const modalEl = document.getElementById("modal");
 
 refreshBtn.onclick = loadDashboard;
 settingsBtn.onclick = openSettings;
+launcherUpdateBtn.onclick = async () => {
+  await runAction("Downloading signed launcher update...", launcherUpdateBtn, async () => {
+    await invoke("install_launcher_update");
+  });
+};
+
+async function checkSelfUpdate() {
+  if (!getInvoke()) return;
+  try {
+    const info = await invoke("check_launcher_update");
+    if (info?.available && info.version) {
+      launcherUpdateBtn.textContent = `Update launcher ${info.version}`;
+      launcherUpdateBtn.hidden = false;
+    } else {
+      launcherUpdateBtn.hidden = true;
+    }
+  } catch (_) {
+    // Silent when offline or before first signed latest.json is published
+    launcherUpdateBtn.hidden = true;
+  }
+}
 document.getElementById("search").oninput = (e) => {
   query = e.target.value.trim().toLowerCase();
   render();
@@ -619,4 +641,4 @@ function escapeHtml(s) {
 }
 
 attachProgressListener();
-loadDashboard();
+loadDashboard().then(() => checkSelfUpdate());

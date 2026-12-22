@@ -138,6 +138,7 @@ body {
 }
 .btn:hover:not(:disabled) { border-color: var(--accent); }
 .btn:disabled { opacity: 0.55; cursor: wait; }
+.btn[hidden] { display: none; }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
 .btn-danger { border-color: var(--danger); color: var(--danger); }
 .btn-sm { padding: 4px 9px; font-size: 12px; flex-shrink: 0; }
