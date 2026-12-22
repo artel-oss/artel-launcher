@@ -257,13 +257,17 @@ async function openSettings(activeTab = "sources") {
         try {
           const info = await invoke("check_launcher_update");
           if (info?.available && info.version) {
-            updStatus.textContent = `Update available: v${info.version} (current v${info.current_version}).`;
+            const msg = `Update available: v${info.version} (current v${info.current_version}).`;
+            updStatus.textContent = msg;
+            setStatus(msg);
             installBtn.textContent = `Install v${info.version}`;
             installBtn.hidden = false;
             launcherUpdateBtn.textContent = `Update launcher ${info.version}`;
             launcherUpdateBtn.hidden = false;
           } else {
-            updStatus.textContent = `Up to date (v${info?.current_version || launcherInfo?.version || "-"}).`;
+            const msg = `Up to date (v${info?.current_version || launcherInfo?.version || "-"}).`;
+            updStatus.textContent = msg;
+            setStatus(msg);
           }
         } catch (err) {
           updStatus.textContent = `Check failed: ${err}`;
