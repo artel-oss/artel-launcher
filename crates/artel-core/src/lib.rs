@@ -400,6 +400,38 @@ impl LauncherCore {
         self.data_dir.join("staging")
     }
 
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    /// Appends a timestamped line to `logs/launcher.log`, rotating to `launcher.log.1` above 1 MiB.
+    pub fn log_event(&self, level: &str, message: &str) {
+        const MAX_LOG_BYTES: u64 = 1024 * 1024;
+        let dir = self.logs_dir();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let log_path = dir.join("launcher.log");
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() >= MAX_LOG_BYTES {
+                let rotated = dir.join("launcher.log.1");
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(&log_path, &rotated);
+            }
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = writeln!(file, "[{ts}] [{level}] {message}");
+        }
+    }
+
     pub fn load_state(&self) -> Result<LauncherState> {
         let path = self.state_path();
         if !path.exists() {
