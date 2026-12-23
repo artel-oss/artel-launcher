@@ -984,6 +984,20 @@ impl LauncherCore {
         &self,
         app: &AppEntry,
         version_str: &str,
+        on_progress: F,
+    ) -> Result<InstalledApp>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        self.install_version_cancellable(app, version_str, None, on_progress)
+            .await
+    }
+
+    pub async fn install_version_cancellable<F>(
+        &self,
+        app: &AppEntry,
+        version_str: &str,
+        cancel: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> Result<InstalledApp>
     where
@@ -1000,8 +1014,19 @@ impl LauncherCore {
         fs::create_dir_all(&staging)?;
 
         let archive_path = staging.join(format!("{}-{}.download", app.id, version.version));
-        self.download_file(&artifact.url, &archive_path, artifact.size, &mut on_progress)
-            .await?;
+        self.download_file_cancellable(
+            &artifact.url,
+            &archive_path,
+            artifact.size,
+            cancel,
+            &mut on_progress,
+        )
+        .await?;
+
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            let _ = fs::remove_file(&archive_path);
+            return Err(ArtelError::Cancelled);
+        }
 
         if let Some(expected) = &artifact.sha256 {
             let actual = sha256_file(&archive_path)?;
@@ -1252,20 +1277,6 @@ impl LauncherCore {
         fs::remove_dir_all(&staging)?;
         fs::create_dir_all(&staging)?;
         Ok(freed)
-    }
-
-    async fn download_file<F>(
-        &self,
-        url: &str,
-        dest: &Path,
-        fallback_total: u64,
-        on_progress: &mut F,
-    ) -> Result<()>
-    where
-        F: FnMut(u64, u64) + Send,
-    {
-        self.download_file_cancellable(url, dest, fallback_total, None, on_progress)
-            .await
     }
 
     async fn download_file_cancellable<F>(

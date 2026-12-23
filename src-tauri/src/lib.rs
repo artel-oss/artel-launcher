@@ -3,13 +3,14 @@ use artel_core::{
     MirrorReport, Registry, StorageInfo, DEFAULT_LAUNCHER_UPDATE_URL, DEFAULT_REGISTRY_URL,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 use tauri::{
@@ -298,6 +299,7 @@ const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.e
 struct AppState {
     core: LauncherCore,
     mirror_cancel: Arc<AtomicBool>,
+    install_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
 }
 
 #[derive(Serialize)]
@@ -466,6 +468,15 @@ struct DownloadProgress {
 }
 
 #[tauri::command]
+fn cancel_install_app(app_state: State<'_, AppState>, app_id: String) {
+    if let Ok(map) = app_state.install_cancels.lock() {
+        if let Some(flag) = map.get(&app_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tauri::command]
 async fn install_app(
     handle: AppHandle,
     app_state: State<'_, AppState>,
@@ -473,9 +484,13 @@ async fn install_app(
     version: String,
 ) -> Result<InstalledApp, String> {
     let app_id = app.id.clone();
-    app_state
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = app_state.install_cancels.lock() {
+        map.insert(app_id.clone(), cancel.clone());
+    }
+    let res = app_state
         .core
-        .install_version_with_progress(&app, &version, move |downloaded, total| {
+        .install_version_cancellable(&app, &version, Some(cancel.as_ref()), move |downloaded, total| {
             let _ = handle.emit(
                 "download-progress",
                 DownloadProgress {
@@ -486,7 +501,11 @@ async fn install_app(
             );
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    if let Ok(mut map) = app_state.install_cancels.lock() {
+        map.remove(&app.id);
+    }
+    res
 }
 
 #[tauri::command]
@@ -637,6 +656,7 @@ pub fn run() {
     let state = AppState {
         core: LauncherCore::new(default_data_dir()),
         mirror_cancel: Arc::new(AtomicBool::new(false)),
+        install_cancels: Arc::new(Mutex::new(BTreeMap::new())),
     };
 
     tauri::Builder::default()
@@ -721,6 +741,7 @@ pub fn run() {
             check_launcher_update,
             install_launcher_update,
             install_app,
+            cancel_install_app,
             launch_app,
             open_url,
             stop_app,
