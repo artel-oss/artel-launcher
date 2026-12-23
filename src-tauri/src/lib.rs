@@ -297,6 +297,7 @@ const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.e
 
 struct AppState {
     core: LauncherCore,
+    mirror_cancel: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -406,6 +407,11 @@ struct MirrorProgress {
 }
 
 #[tauri::command]
+fn cancel_export_mirror(app_state: State<'_, AppState>) {
+    app_state.mirror_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
 async fn export_mirror(
     handle: AppHandle,
     app_state: State<'_, AppState>,
@@ -422,6 +428,8 @@ async fn export_mirror(
         config.mirror_dir = trimmed.to_string();
         let _ = app_state.core.save_config(&config);
     }
+    app_state.mirror_cancel.store(false, Ordering::Relaxed);
+    let cancel = app_state.mirror_cancel.clone();
     let (registry, _) = app_state
         .core
         .load_registry_from_source(&config.registry_source)
@@ -429,11 +437,12 @@ async fn export_mirror(
         .map_err(|e| e.to_string())?;
     app_state
         .core
-        .export_mirror(
+        .export_mirror_cancellable(
             &registry,
             &PathBuf::from(trimmed),
             latest_only,
             current_os_only.unwrap_or(false),
+            Some(cancel),
             move |label, downloaded, total| {
                 let _ = handle.emit(
                     "mirror-progress",
@@ -627,6 +636,7 @@ fn set_autostart(handle: AppHandle, enabled: bool) -> Result<bool, String> {
 pub fn run() {
     let state = AppState {
         core: LauncherCore::new(default_data_dir()),
+        mirror_cancel: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -703,6 +713,7 @@ pub fn run() {
             get_autostart,
             set_autostart,
             export_mirror,
+            cancel_export_mirror,
             get_storage_info,
             clear_staging_cache,
             open_path,
