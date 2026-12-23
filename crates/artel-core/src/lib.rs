@@ -4,9 +4,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use sysinfo::{Pid, System};
 use thiserror::Error;
@@ -41,6 +45,8 @@ pub enum ArtelError {
     InvalidRegistry(String),
     #[error("Invalid registry signature: {0}")]
     InvalidSignature(String),
+    #[error("Operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, ArtelError>;
@@ -623,13 +629,64 @@ impl LauncherCore {
         dest_dir: &Path,
         latest_only: bool,
         current_os_only: bool,
+        on_progress: F,
+    ) -> Result<MirrorReport>
+    where
+        F: FnMut(String, u64, u64) + Send,
+    {
+        self.export_mirror_cancellable(
+            registry,
+            dest_dir,
+            latest_only,
+            current_os_only,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    /// Same as `export_mirror`, but stages downloads locally (much faster for SMB),
+    /// reuses cached SHA-256 values for unchanged existing files, runs blocking I/O
+    /// on `spawn_blocking`, and supports cooperative cancellation.
+    pub async fn export_mirror_cancellable<F>(
+        &self,
+        registry: &Registry,
+        dest_dir: &Path,
+        latest_only: bool,
+        current_os_only: bool,
+        cancel: Option<Arc<AtomicBool>>,
         mut on_progress: F,
     ) -> Result<MirrorReport>
     where
         F: FnMut(String, u64, u64) + Send,
     {
-        let staging_root = dest_dir.join(".staging");
-        fs::create_dir_all(&staging_root)?;
+        let check_cancel = |c: &Option<Arc<AtomicBool>>| -> Result<()> {
+            if c.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                Err(ArtelError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+
+        let local_staging = self.staging_dir().join("mirror");
+        fs::create_dir_all(&local_staging)?;
+
+        // Reuse SHA-256 hashes from existing manifest so SMB exports don't re-read old archives.
+        let mut existing_hashes: BTreeMap<(String, u64), String> = BTreeMap::new();
+        let manifest_path = dest_dir.join("registry.json");
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(prev) = serde_json::from_str::<Registry>(&raw) {
+                for a in prev.apps {
+                    for v in a.versions {
+                        for ar in v.artifacts {
+                            if let Some(sha) = ar.sha256 {
+                                existing_hashes.insert((ar.url, ar.size), sha);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Pre-count total artifacts so UI can display [i/N] progress clearly
         let mut total_count = 0usize;
@@ -661,6 +718,7 @@ impl LauncherCore {
             for ver in iter {
                 let mut mirrored_artifacts = Vec::new();
                 for art in &ver.artifacts {
+                    check_cancel(&cancel)?;
                     if current_os_only
                         && !(art.os == current_os() && art.arch == current_arch())
                         && !(art.os == "any" && art.arch == "any")
@@ -669,36 +727,89 @@ impl LauncherCore {
                     }
                     let idx = artifacts_exported + 1;
                     let filename = artifact_filename(&art.url, &app.id, &ver.version, &art.kind);
-                    let rel_path = format!("artifacts/{}/{}/{}", app.id, ver.version, filename);
+                    let rel_path = format!("artifacts/{}/{}/{}", app.id, ver.version, filename)
+                        .replace('\\', "/");
                     let final_path = dest_dir.join(&rel_path);
                     let stage_path =
-                        staging_root.join(format!("{}-{}-{}", app.id, ver.version, filename));
+                        local_staging.join(format!("{}-{}-{}", app.id, ver.version, filename));
 
-                    let size_now = if final_path.exists() {
-                        fs::metadata(&final_path)?.len()
+                    let (size_now, sha256) = if final_path.exists() {
+                        let existing_size = fs::metadata(&final_path)?.len();
+                        let sha = if let Some(cached) =
+                            existing_hashes.get(&(rel_path.clone(), existing_size))
+                        {
+                            cached.clone()
+                        } else {
+                            on_progress(
+                                format!("[{idx}/{total_count}] Hashing {} {}", app.id, ver.version),
+                                0,
+                                existing_size,
+                            );
+                            let fp = final_path.clone();
+                            tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                .await
+                                .map_err(|e| ArtelError::Io(io::Error::other(e)))??
+                        };
+                        (existing_size, sha)
                     } else {
                         let label = format!("[{idx}/{total_count}] {} {}", app.id, ver.version);
-                        self.download_file(&art.url, &stage_path, art.size, &mut |done, total| {
-                            on_progress(label.clone(), done, total);
-                        })
-                        .await?;
+                        let dl_res = self
+                            .download_file_cancellable(
+                                &art.url,
+                                &stage_path,
+                                art.size,
+                                cancel.as_deref(),
+                                &mut |done, total| {
+                                    on_progress(label.clone(), done, total);
+                                },
+                            )
+                            .await;
+                        if let Err(err) = dl_res {
+                            let _ = fs::remove_file(&stage_path);
+                            let _ = fs::remove_dir_all(&local_staging);
+                            return Err(err);
+                        }
+                        check_cancel(&cancel)?;
+
+                        let sp_hash = stage_path.clone();
+                        let sha = tokio::task::spawn_blocking(move || sha256_file(&sp_hash))
+                            .await
+                            .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                        let sz = fs::metadata(&stage_path)?.len();
+
+                        on_progress(format!("Copying {label}"), sz, sz);
                         if let Some(parent) = final_path.parent() {
                             fs::create_dir_all(parent)?;
+                        }
+                        let tmp_dest = final_path.with_extension("tmp");
+                        let sp_copy = stage_path.clone();
+                        let td_copy = tmp_dest.clone();
+                        let cancel_copy = cancel.clone();
+                        let copy_res = tokio::task::spawn_blocking(move || {
+                            copy_file_cancelable(&sp_copy, &td_copy, cancel_copy.as_deref())
+                        })
+                        .await
+                        .map_err(|e| ArtelError::Io(io::Error::other(e)))?;
+                        if let Err(err) = copy_res {
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            let _ = fs::remove_dir_all(&local_staging);
+                            return Err(err);
                         }
                         if final_path.exists() {
                             let _ = fs::remove_file(&final_path);
                         }
-                        fs::rename(&stage_path, &final_path)?;
-                        fs::metadata(&final_path)?.len()
+                        fs::rename(&tmp_dest, &final_path)?;
+                        let _ = fs::remove_file(&stage_path);
+                        (sz, sha)
                     };
 
-                    let sha256 = sha256_file(&final_path)?;
                     artifacts_exported += 1;
                     mirrored_artifacts.push(Artifact {
                         os: art.os.clone(),
                         arch: art.arch.clone(),
                         kind: art.kind.clone(),
-                        url: rel_path.replace('\\', "/"),
+                        url: rel_path,
                         sha256: Some(sha256),
                         size: size_now,
                         entry: art.entry.clone(),
@@ -726,19 +837,31 @@ impl LauncherCore {
             });
         }
 
-        let launcher_exported = self
-            .export_launcher_mirror(DEFAULT_LAUNCHER_UPDATE_URL, dest_dir, &mut on_progress)
+        check_cancel(&cancel)?;
+        let launcher_exported = match self
+            .export_launcher_mirror_cancellable(
+                DEFAULT_LAUNCHER_UPDATE_URL,
+                dest_dir,
+                cancel.as_deref(),
+                &mut on_progress,
+            )
             .await
-            .unwrap_or(false);
+        {
+            Ok(v) => v,
+            Err(ArtelError::Cancelled) => {
+                let _ = fs::remove_dir_all(&local_staging);
+                return Err(ArtelError::Cancelled);
+            }
+            Err(_) => false,
+        };
 
-        let _ = fs::remove_dir_all(&staging_root);
+        let _ = fs::remove_dir_all(&local_staging);
 
         let mirrored_registry = Registry {
             schema_version: registry.schema_version,
             generated_at: registry.generated_at.clone(),
             apps: mirrored_apps,
         };
-        let manifest_path = dest_dir.join("registry.json");
         let tmp_manifest = dest_dir.join("registry.json.tmp");
         fs::write(&tmp_manifest, serde_json::to_vec_pretty(&mirrored_registry)?)?;
         fs::rename(tmp_manifest, &manifest_path)?;
@@ -762,6 +885,20 @@ impl LauncherCore {
     where
         F: FnMut(String, u64, u64) + Send,
     {
+        self.export_launcher_mirror_cancellable(latest_json_url, dest_dir, None, on_progress)
+            .await
+    }
+
+    pub async fn export_launcher_mirror_cancellable<F>(
+        &self,
+        latest_json_url: &str,
+        dest_dir: &Path,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(String, u64, u64) + Send,
+    {
         let mut json: serde_json::Value = self
             .http
             .get(latest_json_url)
@@ -772,13 +909,16 @@ impl LauncherCore {
             .await?;
 
         let launcher_dir = dest_dir.join("launcher");
-        let staging_dir = dest_dir.join(".staging");
+        let local_staging = self.staging_dir().join("mirror");
         fs::create_dir_all(&launcher_dir)?;
-        fs::create_dir_all(&staging_dir)?;
+        fs::create_dir_all(&local_staging)?;
 
         let mut downloaded_any = false;
         if let Some(platforms) = json.get_mut("platforms").and_then(|v| v.as_object_mut()) {
             for (platform_key, entry) in platforms.iter_mut() {
+                if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(ArtelError::Cancelled);
+                }
                 let Some(url_str) = entry.get("url").and_then(|v| v.as_str()).map(String::from)
                 else {
                     continue;
@@ -791,13 +931,25 @@ impl LauncherCore {
                     .to_string();
                 let final_path = launcher_dir.join(&filename);
                 if !final_path.exists() {
-                    let stage_path = staging_dir.join(format!("launcher-{filename}"));
+                    let stage_path = local_staging.join(format!("launcher-{filename}"));
                     let label = format!("launcher {platform_key}");
-                    self.download_file(&url_str, &stage_path, 0, &mut |done, total| {
-                        on_progress(label.clone(), done, total);
-                    })
+                    self.download_file_cancellable(
+                        &url_str,
+                        &stage_path,
+                        0,
+                        cancel,
+                        &mut |done, total| {
+                            on_progress(label.clone(), done, total);
+                        },
+                    )
                     .await?;
-                    fs::rename(&stage_path, &final_path)?;
+                    let tmp_dest = final_path.with_extension("tmp");
+                    fs::copy(&stage_path, &tmp_dest)?;
+                    if final_path.exists() {
+                        let _ = fs::remove_file(&final_path);
+                    }
+                    fs::rename(&tmp_dest, &final_path)?;
+                    let _ = fs::remove_file(&stage_path);
                 }
                 entry["url"] = serde_json::Value::String(format!("launcher/{filename}"));
                 downloaded_any = true;
@@ -1112,11 +1264,29 @@ impl LauncherCore {
     where
         F: FnMut(u64, u64) + Send,
     {
+        self.download_file_cancellable(url, dest, fallback_total, None, on_progress)
+            .await
+    }
+
+    async fn download_file_cancellable<F>(
+        &self,
+        url: &str,
+        dest: &Path,
+        fallback_total: u64,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(ArtelError::Cancelled);
+        }
         if !is_http_url(url) {
             let src = PathBuf::from(url);
             let total = fs::metadata(&src)?.len();
             on_progress(0, total);
-            fs::copy(&src, dest)?;
+            copy_file_cancelable(&src, dest, cancel)?;
             on_progress(total, total);
             return Ok(());
         }
@@ -1128,6 +1298,11 @@ impl LauncherCore {
         on_progress(0, total);
         let mut file = tokio::fs::File::create(dest).await?;
         while let Some(chunk) = resp.chunk().await? {
+            if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                drop(file);
+                let _ = fs::remove_file(dest);
+                return Err(ArtelError::Cancelled);
+            }
             file.write_all(&chunk).await?;
             downloaded += chunk.len() as u64;
             if downloaded - last_reported >= 256 * 1024 || (total > 0 && downloaded >= total) {
@@ -1139,6 +1314,26 @@ impl LauncherCore {
         on_progress(downloaded, total);
         Ok(())
     }
+}
+
+fn copy_file_cancelable(src: &Path, dest: &Path, cancel: Option<&AtomicBool>) -> Result<()> {
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dest)?;
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            return Err(ArtelError::Cancelled);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {

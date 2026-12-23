@@ -26,6 +26,8 @@ const I18N = {
     saveReload: "Save & Reload",
     resetDefault: "Reset to default",
     exportMirror: "Export mirror",
+    cancel: "Cancel",
+    cancelling: "Cancelling...",
     checkUpdates: "Check for updates",
     upToDate: "Up to date",
     registryLabel: "Registry",
@@ -60,6 +62,8 @@ const I18N = {
     saveReload: "Сохранить и обновить",
     resetDefault: "Сбросить по умолчанию",
     exportMirror: "Экспортировать зеркало",
+    cancel: "Отмена",
+    cancelling: "Отмена...",
     checkUpdates: "Проверить обновления",
     upToDate: "Актуальная версия",
     registryLabel: "Реестр",
@@ -109,6 +113,7 @@ let currentTab = "all";
 let query = "";
 const downloadProgress = new Map();
 const activeInstalls = new Set();
+let mirrorExportRunning = false;
 
 function attachProgressListener() {
   const listen = window.__TAURI__?.event?.listen;
@@ -238,8 +243,11 @@ async function openSettings(activeTab = "sources") {
         <input id="currentOsOnlyChk" type="checkbox" checked />
         <span>Current OS only (faster)</span>
       </label>
-      <button id="exportMirrorBtn" class="btn btn-primary">Export mirror</button>
-      <div id="mirrorProgressWrap" class="progress-wrap" hidden>
+      <div class="actions">
+        <button id="exportMirrorBtn" class="btn btn-primary">${escapeHtml(t("exportMirror"))}</button>
+        <button id="cancelMirrorBtn" class="btn btn-danger" ${mirrorExportRunning ? "" : "hidden"}>${escapeHtml(t("cancel"))}</button>
+      </div>
+      <div id="mirrorProgressWrap" class="progress-wrap" ${mirrorExportRunning ? "" : "hidden"}>
         <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
       </div>
       <div id="mirrorStatus" class="hint"></div>
@@ -288,6 +296,17 @@ async function openSettings(activeTab = "sources") {
     const saveBtn = body.querySelector("#saveSourceBtn");
     const resetBtn = body.querySelector("#resetSourceBtn");
     const exportBtn = body.querySelector("#exportMirrorBtn");
+    const cancelMirrorBtn = body.querySelector("#cancelMirrorBtn");
+    exportBtn.disabled = mirrorExportRunning;
+
+    cancelMirrorBtn.onclick = async () => {
+      cancelMirrorBtn.disabled = true;
+      mirrorStatus.textContent = t("cancelling");
+      setStatus(t("cancelling"));
+      try {
+        await invoke("cancel_export_mirror");
+      } catch (_) {}
+    };
 
     saveBtn.onclick = async () => {
       await runAction("Saving registry source...", saveBtn, async () => {
@@ -309,9 +328,13 @@ async function openSettings(activeTab = "sources") {
         mirrorStatus.textContent = "Enter a destination folder path.";
         return;
       }
+      mirrorExportRunning = true;
+      refreshBtn.disabled = true;
+      cancelMirrorBtn.hidden = false;
+      cancelMirrorBtn.disabled = false;
       mirrorProgressWrap.hidden = false;
       mirrorProgressFill.style.width = "0%";
-      mirrorStatus.textContent = "Starting export...";
+      mirrorStatus.textContent = "Preparing export...";
       await runAction("Exporting offline mirror...", exportBtn, async () => {
         try {
           const rep = await invoke("export_mirror", {
@@ -327,6 +350,11 @@ async function openSettings(activeTab = "sources") {
         } catch (err) {
           mirrorStatus.textContent = `Error: ${err}`;
           throw err;
+        } finally {
+          mirrorExportRunning = false;
+          refreshBtn.disabled = false;
+          cancelMirrorBtn.hidden = true;
+          cancelMirrorBtn.disabled = false;
         }
       });
     };
@@ -526,6 +554,7 @@ async function runAction(label, btn, fn) {
 }
 
 async function loadDashboard() {
+  if (mirrorExportRunning) return;
   if (!getInvoke()) {
     setStatus("Run inside Tauri runtime (withGlobalTauri missing).", true);
     return;
