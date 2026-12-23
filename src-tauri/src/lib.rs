@@ -453,7 +453,7 @@ async fn export_mirror(
         .load_registry_from_source(&config.registry_source)
         .await
         .map_err(|e| e.to_string())?;
-    app_state
+    match app_state
         .core
         .export_mirror_cancellable(
             &registry,
@@ -473,7 +473,24 @@ async fn export_mirror(
             },
         )
         .await
-        .map_err(|e| e.to_string())
+    {
+        Ok(rep) => {
+            app_state.core.log_event(
+                "INFO",
+                &format!(
+                    "export_mirror done: {} apps, {} artifacts -> {}",
+                    rep.apps_exported, rep.artifacts_exported, rep.manifest_path
+                ),
+            );
+            Ok(rep)
+        }
+        Err(e) => {
+            app_state
+                .core
+                .log_event("ERROR", &format!("export_mirror failed: {e}"));
+            Err(e.to_string())
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -648,6 +665,13 @@ fn clear_staging_cache(app_state: State<'_, AppState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
+fn open_logs_dir(app_state: State<'_, AppState>) -> Result<(), String> {
+    let dir = app_state.core.logs_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_path(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
     let target = PathBuf::from(path.trim());
     if !target.exists() {
@@ -698,6 +722,7 @@ pub fn run() {
         mirror_cancel: Arc::new(AtomicBool::new(false)),
         install_cancels: Arc::new(Mutex::new(BTreeMap::new())),
     };
+    state.core.log_event("INFO", "Artel Launcher starting");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -792,6 +817,7 @@ pub fn run() {
             get_storage_info,
             clear_staging_cache,
             open_path,
+            open_logs_dir,
             get_launcher_info,
             check_launcher_update,
             install_launcher_update,

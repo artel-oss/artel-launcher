@@ -376,6 +376,7 @@ async function openSettings(activeTab = "sources") {
       <div class="actions">
         <button id="openAppsBtn" class="btn">Open apps folder</button>
         <button id="openDataBtn" class="btn">Open config folder</button>
+        <button id="openLogsBtn" class="btn">Open logs folder</button>
         <button id="clearCacheBtn" class="btn btn-danger">Clear staging cache</button>
       </div>
       <div id="storageStatus" class="hint"></div>
@@ -394,6 +395,9 @@ async function openSettings(activeTab = "sources") {
     };
     body.querySelector("#openDataBtn").onclick = () => {
       if (storage?.data_dir) invoke("open_path", { path: storage.data_dir });
+    };
+    body.querySelector("#openLogsBtn").onclick = () => {
+      invoke("open_logs_dir").catch((err) => setStatus(`Error: ${err}`, true));
     };
     const clearBtn = body.querySelector("#clearCacheBtn");
     clearBtn.onclick = async () => {
