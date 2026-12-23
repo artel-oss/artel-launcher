@@ -1279,20 +1279,6 @@ impl LauncherCore {
         Ok(freed)
     }
 
-    async fn download_file<F>(
-        &self,
-        url: &str,
-        dest: &Path,
-        fallback_total: u64,
-        on_progress: &mut F,
-    ) -> Result<()>
-    where
-        F: FnMut(u64, u64) + Send,
-    {
-        self.download_file_cancellable(url, dest, fallback_total, None, on_progress)
-            .await
-    }
-
     async fn download_file_cancellable<F>(
         &self,
         url: &str,
