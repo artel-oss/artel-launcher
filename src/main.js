@@ -910,7 +910,30 @@ function openDetails(app, inst, activeTab = "overview") {
         </div>
       `;
     } else if (activeTab === "manage" && inst) {
+      const vers = Array.isArray(inst.installed_versions) && inst.installed_versions.length
+        ? inst.installed_versions
+        : [inst.current_version];
+      const verRows = vers
+        .map((v) => {
+          const isActive = v === inst.current_version;
+          return `
+            <div class="kv-row">
+              <span class="kv-key">v${escapeHtml(v)}</span>
+              <span class="kv-val" style="display:flex;gap:6px;align-items:center">
+                ${
+                  isActive
+                    ? '<span class="pill pill-installed">Active</span>'
+                    : `<button class="btn btn-sm" data-switch-ver="${escapeHtml(v)}">Use</button>
+                       <button class="btn btn-sm btn-danger" data-remove-ver="${escapeHtml(v)}">Remove</button>`
+                }
+              </span>
+            </div>
+          `;
+        })
+        .join("");
       body.innerHTML = `
+        <h3 class="section-title" style="margin-top:0">Installed versions</h3>
+        <div class="kv-table" style="margin-bottom:14px">${verRows}</div>
         <label>
           <span class="section-title">Launch options</span>
           <input id="argsInput" value="${escapeHtml(inst.launch_args || "")}" placeholder='--flag "value"' />
@@ -920,6 +943,26 @@ function openDetails(app, inst, activeTab = "overview") {
           <button id="uninstallBtn" class="btn btn-danger">Uninstall</button>
         </div>
       `;
+      body.querySelectorAll("[data-switch-ver]").forEach((btn) => {
+        btn.onclick = async () => {
+          const version = btn.dataset.switchVer;
+          await runAction(`Switching ${app.name} to ${version}...`, btn, async () => {
+            await invoke("switch_app_version", { appId: app.id, version });
+            await loadDashboard();
+            openDetails(app, dashboard?.state?.apps?.[app.id] || inst, "manage");
+          });
+        };
+      });
+      body.querySelectorAll("[data-remove-ver]").forEach((btn) => {
+        btn.onclick = async () => {
+          const version = btn.dataset.removeVer;
+          await runAction(`Removing ${app.name} ${version}...`, btn, async () => {
+            await invoke("remove_app_version", { appId: app.id, version });
+            await loadDashboard();
+            openDetails(app, dashboard?.state?.apps?.[app.id] || inst, "manage");
+          });
+        };
+      });
       const saveBtn = body.querySelector("#saveArgsBtn");
       saveBtn.onclick = async () => {
         const args = body.querySelector("#argsInput").value;

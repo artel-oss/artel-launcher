@@ -602,6 +602,30 @@ fn uninstall_app(app_state: State<'_, AppState>, app_id: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn switch_app_version(
+    app_state: State<'_, AppState>,
+    app_id: String,
+    version: String,
+) -> Result<InstalledApp, String> {
+    app_state
+        .core
+        .switch_app_version(&app_id, &version)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_app_version(
+    app_state: State<'_, AppState>,
+    app_id: String,
+    version: String,
+) -> Result<InstalledApp, String> {
+    app_state
+        .core
+        .remove_app_version(&app_id, &version)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn set_launch_args(
     app_state: State<'_, AppState>,
     app_id: String,
@@ -777,6 +801,8 @@ pub fn run() {
             open_url,
             stop_app,
             uninstall_app,
+            switch_app_version,
+            remove_app_version,
             set_launch_args
         ])
         .run(tauri::generate_context!())
