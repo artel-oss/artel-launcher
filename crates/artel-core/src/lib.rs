@@ -842,6 +842,7 @@ impl LauncherCore {
             .export_launcher_mirror_cancellable(
                 DEFAULT_LAUNCHER_UPDATE_URL,
                 dest_dir,
+                current_os_only,
                 cancel.as_deref(),
                 &mut on_progress,
             )
@@ -885,7 +886,7 @@ impl LauncherCore {
     where
         F: FnMut(String, u64, u64) + Send,
     {
-        self.export_launcher_mirror_cancellable(latest_json_url, dest_dir, None, on_progress)
+        self.export_launcher_mirror_cancellable(latest_json_url, dest_dir, false, None, on_progress)
             .await
     }
 
@@ -893,6 +894,7 @@ impl LauncherCore {
         &self,
         latest_json_url: &str,
         dest_dir: &Path,
+        current_os_only: bool,
         cancel: Option<&AtomicBool>,
         on_progress: &mut F,
     ) -> Result<bool>
@@ -908,14 +910,30 @@ impl LauncherCore {
             .json()
             .await?;
 
+        let version_dir_name = json
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+            .map(String::from);
+
         let launcher_dir = dest_dir.join("launcher");
+        let target_dir = match &version_dir_name {
+            Some(ver) => launcher_dir.join(ver),
+            None => launcher_dir.clone(),
+        };
         let local_staging = self.staging_dir().join("mirror");
-        fs::create_dir_all(&launcher_dir)?;
+        fs::create_dir_all(&target_dir)?;
         fs::create_dir_all(&local_staging)?;
 
         let mut downloaded_any = false;
+        let mut dropped_keys = Vec::new();
         if let Some(platforms) = json.get_mut("platforms").and_then(|v| v.as_object_mut()) {
             for (platform_key, entry) in platforms.iter_mut() {
+                if current_os_only && !platform_matches_current(platform_key) {
+                    dropped_keys.push(platform_key.clone());
+                    continue;
+                }
                 if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                     return Err(ArtelError::Cancelled);
                 }
@@ -929,7 +947,7 @@ impl LauncherCore {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(platform_key.as_str())
                     .to_string();
-                let final_path = launcher_dir.join(&filename);
+                let final_path = target_dir.join(&filename);
                 if !final_path.exists() {
                     let stage_path = local_staging.join(format!("launcher-{filename}"));
                     let label = format!("launcher {platform_key}");
@@ -951,8 +969,15 @@ impl LauncherCore {
                     fs::rename(&tmp_dest, &final_path)?;
                     let _ = fs::remove_file(&stage_path);
                 }
-                entry["url"] = serde_json::Value::String(format!("launcher/{filename}"));
+                let rel_url = match &version_dir_name {
+                    Some(ver) => format!("launcher/{ver}/{filename}"),
+                    None => format!("launcher/{filename}"),
+                };
+                entry["url"] = serde_json::Value::String(rel_url);
                 downloaded_any = true;
+            }
+            for k in dropped_keys {
+                platforms.remove(&k);
             }
         }
 
@@ -1325,6 +1350,19 @@ impl LauncherCore {
         on_progress(downloaded, total);
         Ok(())
     }
+}
+
+fn platform_matches_current(platform_key: &str) -> bool {
+    let prefix = match (current_os(), current_arch()) {
+        ("windows", "x64") => "windows-x86_64",
+        ("windows", "arm64") => "windows-aarch64",
+        ("linux", "x64") => "linux-x86_64",
+        ("linux", "arm64") => "linux-aarch64",
+        ("macos", "arm64") => "darwin-aarch64",
+        ("macos", "x64") => "darwin-x86_64",
+        _ => return true,
+    };
+    platform_key.starts_with(prefix)
 }
 
 fn copy_file_cancelable(src: &Path, dest: &Path, cancel: Option<&AtomicBool>) -> Result<()> {
