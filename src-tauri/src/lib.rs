@@ -252,7 +252,19 @@ async fn check_launcher_update(
         .map_err(|e| e.to_string())?;
 
     let current_version = handle.package_info().version.to_string();
-    match updater.check().await.map_err(|e| e.to_string())? {
+    let check_res = updater.check().await.map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("None of the fallback platforms") {
+            format!(
+                "Update for {}-{} is not published yet (release build may still be in progress).",
+                artel_core::current_os(),
+                artel_core::current_arch()
+            )
+        } else {
+            msg
+        }
+    })?;
+    match check_res {
         Some(update) => Ok(LauncherUpdateInfo {
             available: true,
             current_version,
