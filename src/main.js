@@ -669,6 +669,16 @@ function render() {
       });
       b.disabled = isBusy;
       actions.appendChild(b);
+      if (isBusy) {
+        const cBtn = button(t("cancel"), "btn btn-danger", async () => {
+          cBtn.disabled = true;
+          cBtn.textContent = t("cancelling");
+          try {
+            await invoke("cancel_install_app", { appId: app.id });
+          } catch (_) {}
+        });
+        actions.appendChild(cBtn);
+      }
     } else {
       if (isRunning) {
         if (app.health_url) {
@@ -706,6 +716,16 @@ function render() {
         });
         updBtn.disabled = isBusy;
         actions.appendChild(updBtn);
+        if (isBusy) {
+          const cBtn = button(t("cancel"), "btn btn-danger", async () => {
+            cBtn.disabled = true;
+            cBtn.textContent = t("cancelling");
+            try {
+              await invoke("cancel_install_app", { appId: app.id });
+            } catch (_) {}
+          });
+          actions.appendChild(cBtn);
+        }
       }
     }
 
