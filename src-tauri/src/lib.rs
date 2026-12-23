@@ -155,16 +155,20 @@ fn start_local_mirror_server(mirror_dir: PathBuf) -> Result<LocalMirrorServer, S
                         );
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&body);
-                    } else if let Some(file_name) = path_only.strip_prefix("/launcher/") {
-                        if file_name.is_empty()
-                            || file_name.contains("..")
-                            || file_name.contains('/')
-                            || file_name.contains('\\')
-                        {
+                    } else if let Some(rel) = path_only.strip_prefix("/launcher/") {
+                        let segments: Vec<&str> = rel.split('/').collect();
+                        let valid_rel = (segments.len() == 1 || segments.len() == 2)
+                            && segments.iter().all(|s| {
+                                !s.is_empty() && !s.contains("..") && !s.contains('\\')
+                            });
+                        if !valid_rel {
                             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
                         }
-                        let target = launcher_dir.join(file_name);
+                        let mut target = launcher_dir.clone();
+                        for seg in segments {
+                            target.push(seg);
+                        }
                         let Ok(mut file) = std::fs::File::open(&target) else {
                             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
@@ -794,6 +798,37 @@ mod tests {
         let mut body = Vec::new();
         s2.read_to_end(&mut body).unwrap();
         assert!(body.ends_with(b"MZ-TEST"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_mirror_server_serves_versioned_layout_and_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!("artel-mirror-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ver_dir = root.join("launcher").join("0.4.3");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::write(ver_dir.join("setup.exe"), b"MZ-VER").unwrap();
+        std::fs::write(
+            root.join("launcher").join("latest.json"),
+            r#"{"version":"0.4.3","platforms":{"windows-x86_64":{"url":"launcher/0.4.3/setup.exe","signature":"sig"}}}"#,
+        )
+        .unwrap();
+
+        let srv = start_local_mirror_server(root.clone()).unwrap();
+        let addr = srv.endpoint.strip_prefix("http://").unwrap().split('/').next().unwrap();
+
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(b"GET /launcher/0.4.3/setup.exe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut body = Vec::new();
+        s.read_to_end(&mut body).unwrap();
+        assert!(body.ends_with(b"MZ-VER"));
+
+        let mut bad = std::net::TcpStream::connect(addr).unwrap();
+        bad.write_all(b"GET /launcher/../secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut bad_resp = String::new();
+        bad.read_to_string(&mut bad_resp).unwrap();
+        assert!(bad_resp.contains("400 Bad Request"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
