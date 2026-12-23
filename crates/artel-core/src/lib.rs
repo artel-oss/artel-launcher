@@ -1241,6 +1241,67 @@ impl LauncherCore {
         Ok(())
     }
 
+    pub fn switch_app_version(&self, app_id: &str, version: &str) -> Result<InstalledApp> {
+        let mut state = self.load_state()?;
+        let installed = state
+            .apps
+            .get_mut(app_id)
+            .ok_or_else(|| ArtelError::NotInstalled(app_id.to_string()))?;
+        if let Some(pid) = installed.pid {
+            if Self::is_pid_running(pid) {
+                return Err(ArtelError::AppRunning(app_id.to_string(), pid));
+            }
+        }
+        if !installed.installed_versions.iter().any(|v| v == version)
+            || !self.version_dir(app_id, version).exists()
+        {
+            return Err(ArtelError::VersionNotFound(
+                app_id.to_string(),
+                version.to_string(),
+            ));
+        }
+        installed.current_version = version.to_string();
+        let out = installed.clone();
+        self.save_state(&state)?;
+        Ok(out)
+    }
+
+    pub fn remove_app_version(&self, app_id: &str, version: &str) -> Result<InstalledApp> {
+        let mut state = self.load_state()?;
+        let installed = state
+            .apps
+            .get_mut(app_id)
+            .ok_or_else(|| ArtelError::NotInstalled(app_id.to_string()))?;
+        if installed.current_version == version {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "Cannot remove active version {version}; switch version or uninstall app"
+            )));
+        }
+        let dir = self.version_dir(app_id, version);
+        if dir.exists() {
+            let mut last_err = None;
+            for _ in 0..6 {
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err.into());
+            }
+        }
+        installed.installed_versions.retain(|v| v != version);
+        let out = installed.clone();
+        self.save_state(&state)?;
+        Ok(out)
+    }
+
     pub fn set_launch_args(&self, app_id: &str, args: String) -> Result<()> {
         let mut state = self.load_state()?;
         let installed = state
