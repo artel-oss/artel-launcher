@@ -239,6 +239,8 @@ pub struct LauncherConfig {
     pub registry_source: String,
     #[serde(default = "default_locale")]
     pub locale: String,
+    #[serde(default)]
+    pub mirror_dir: String,
 }
 
 impl Default for LauncherConfig {
@@ -246,6 +248,7 @@ impl Default for LauncherConfig {
         Self {
             registry_source: DEFAULT_REGISTRY_URL.to_string(),
             locale: default_locale(),
+            mirror_dir: String::new(),
         }
     }
 }

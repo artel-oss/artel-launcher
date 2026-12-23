@@ -151,10 +151,12 @@ function formatBytes(bytes) {
 
 async function openSettings(activeTab = "sources") {
   let currentSource = dashboard?.registry_source || "";
+  let currentMirrorDir = "";
   try {
     const cfg = await invoke("get_config");
     currentSource = cfg.registry_source || currentSource;
     localeSetting = cfg.locale || localeSetting;
+    currentMirrorDir = cfg.mirror_dir || "";
   } catch (_) {}
 
   let storage = null;
@@ -226,7 +228,7 @@ async function openSettings(activeTab = "sources") {
       <p class="hint">Downloads artifacts from the current source into a folder, calculates SHA-256 checksums, and writes a self-contained <code>registry.json</code> for air-gapped networks.</p>
       <label class="form-label">
         <span>Destination folder</span>
-        <input id="mirrorDirInput" placeholder="D:\\artel-mirror" />
+        <input id="mirrorDirInput" value="${escapeHtml(currentMirrorDir)}" placeholder="D:\\artel-mirror" />
       </label>
       <label class="check-row">
         <input id="latestOnlyChk" type="checkbox" checked />
@@ -275,6 +277,9 @@ async function openSettings(activeTab = "sources") {
     }
     const sourceInput = body.querySelector("#sourceInput");
     const mirrorDirInput = body.querySelector("#mirrorDirInput");
+    mirrorDirInput.onchange = () => {
+      invoke("set_mirror_dir", { mirrorDir: mirrorDirInput.value }).catch(() => {});
+    };
     const latestOnlyChk = body.querySelector("#latestOnlyChk");
     const currentOsOnlyChk = body.querySelector("#currentOsOnlyChk");
     const mirrorStatus = body.querySelector("#mirrorStatus");
