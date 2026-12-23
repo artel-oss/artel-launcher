@@ -496,7 +496,10 @@ const settingsBtn = document.getElementById("settingsBtn");
 const launcherUpdateBtn = document.getElementById("launcherUpdateBtn");
 const modalEl = document.getElementById("modal");
 
-refreshBtn.onclick = loadDashboard;
+refreshBtn.onclick = async () => {
+  await loadDashboard();
+  checkSelfUpdate();
+};
 settingsBtn.onclick = () => openSettings("sources");
 launcherUpdateBtn.onclick = async () => {
   await runAction("Downloading signed launcher update...", launcherUpdateBtn, async () => {
@@ -1023,6 +1026,11 @@ attachProgressListener();
     try {
       const cfg = await invoke("get_config");
       if (cfg?.locale) localeSetting = cfg.locale;
+    } catch (_) {}
+    try {
+      const info = await invoke("get_launcher_info");
+      const badge = document.getElementById("launcherVersionBadge");
+      if (badge && info?.version) badge.textContent = `v${info.version}`;
     } catch (_) {}
   }
   applyStaticLabels();
