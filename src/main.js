@@ -34,6 +34,28 @@ const I18N = {
     sigSigned: "Signed",
     sigUnsigned: "Unsigned",
     appsShort: "apps",
+    registrySourceLabel: "Registry source (HTTPS URL or folder path)",
+    exportMirrorTitle: "Export Offline Mirror",
+    destFolder: "Destination folder",
+    latestOnlyLabel: "Latest version only (recommended)",
+    currentOsOnlyLabel: "Current OS only (faster)",
+    openAppsFolder: "Open apps folder",
+    openConfigFolder: "Open config folder",
+    openLogsFolder: "Open logs folder",
+    clearStagingCache: "Clear staging cache",
+    installedAppsTotal: "Installed apps total",
+    stagingCache: "Staging cache",
+    launcherVersion: "Launcher version",
+    platformLabel: "Platform",
+    updateEndpoint: "Update endpoint",
+    installedVersions: "Installed versions",
+    launchOptions: "Launch options",
+    saveOptions: "Save options",
+    uninstall: "Uninstall",
+    activePill: "Active",
+    useVersion: "Use",
+    removeVersion: "Remove",
+    updateAll: "Update all",
   },
   ru: {
     searchPlaceholder: "Поиск приложений...",
@@ -70,6 +92,28 @@ const I18N = {
     sigSigned: "Подписан",
     sigUnsigned: "Без подписи",
     appsShort: "прил.",
+    registrySourceLabel: "Источник реестра (HTTPS URL или путь к папке)",
+    exportMirrorTitle: "Экспорт офлайн-зеркала",
+    destFolder: "Папка назначения",
+    latestOnlyLabel: "Только последняя версия (рекомендуется)",
+    currentOsOnlyLabel: "Только текущая ОС (быстрее)",
+    openAppsFolder: "Открыть папку приложений",
+    openConfigFolder: "Открыть папку настроек",
+    openLogsFolder: "Открыть папку логов",
+    clearStagingCache: "Очистить кэш загрузок",
+    installedAppsTotal: "Всего занято приложениями",
+    stagingCache: "Кэш загрузок (staging)",
+    launcherVersion: "Версия лаунчера",
+    platformLabel: "Платформа",
+    updateEndpoint: "Источник обновлений",
+    installedVersions: "Установленные версии",
+    launchOptions: "Параметры запуска",
+    saveOptions: "Сохранить параметры",
+    uninstall: "Удалить",
+    activePill: "Активна",
+    useVersion: "Выбрать",
+    removeVersion: "Удалить",
+    updateAll: "Обновить всё",
   },
 };
 
@@ -96,6 +140,43 @@ function applyStaticLabels() {
   if (allTab) allTab.textContent = t("allApps");
   const instTab = document.querySelector('[data-tab="installed"]');
   if (instTab) instTab.textContent = t("installed");
+  updateAllToolbarButton();
+}
+
+function getPendingUpdates() {
+  if (!dashboard) return [];
+  const installedMap = dashboard.state?.apps || {};
+  return dashboard.registry.apps
+    .map((app) => {
+      const inst = installedMap[app.id];
+      const latest = app.versions?.[0];
+      if (!inst || !latest || inst.current_version === latest.version) return null;
+      return { app, version: latest.version };
+    })
+    .filter(Boolean);
+}
+
+function updateAllToolbarButton() {
+  const btn = document.getElementById("updateAllBtn");
+  if (!btn) return;
+  const pending = getPendingUpdates();
+  if (pending.length === 0) {
+    btn.hidden = true;
+    return;
+  }
+  btn.textContent = `${t("updateAll")} (${pending.length})`;
+  btn.hidden = false;
+  btn.disabled = activeInstalls.size > 0;
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      for (const item of getPendingUpdates()) {
+        await performInstall(item.app, item.version, null);
+      }
+    } finally {
+      updateAllToolbarButton();
+    }
+  };
 }
 
 function getInvoke() {
@@ -220,7 +301,7 @@ async function openSettings(activeTab = "sources") {
       </label>
       <hr class="divider" />
       <label class="form-label">
-        <span>Registry source (HTTPS URL or folder path)</span>
+        <span>${escapeHtml(t("registrySourceLabel"))}</span>
         <input id="sourceInput" value="${escapeHtml(currentSource)}" placeholder="https://... or \\\\server\\share\\artel or D:\\artel-mirror" />
       </label>
       <p class="hint">Supports remote HTTP(S) feeds (GitHub / Nexus / Nginx) and local or SMB folders containing <code>registry.json</code> + <code>artifacts/</code>.</p>
@@ -229,19 +310,19 @@ async function openSettings(activeTab = "sources") {
         <button id="resetSourceBtn" class="btn">${escapeHtml(t("resetDefault"))}</button>
       </div>
       <hr class="divider" />
-      <h3 class="section-title" style="margin:0">Export Offline Mirror</h3>
+      <h3 class="section-title" style="margin:0">${escapeHtml(t("exportMirrorTitle"))}</h3>
       <p class="hint">Downloads artifacts from the current source into a folder, calculates SHA-256 checksums, and writes a self-contained <code>registry.json</code> for air-gapped networks.</p>
       <label class="form-label">
-        <span>Destination folder</span>
+        <span>${escapeHtml(t("destFolder"))}</span>
         <input id="mirrorDirInput" value="${escapeHtml(currentMirrorDir)}" placeholder="D:\\artel-mirror" />
       </label>
       <label class="check-row">
         <input id="latestOnlyChk" type="checkbox" checked />
-        <span>Latest version only (recommended)</span>
+        <span>${escapeHtml(t("latestOnlyLabel"))}</span>
       </label>
       <label class="check-row">
         <input id="currentOsOnlyChk" type="checkbox" checked />
-        <span>Current OS only (faster)</span>
+        <span>${escapeHtml(t("currentOsOnlyLabel"))}</span>
       </label>
       <div class="actions">
         <button id="exportMirrorBtn" class="btn btn-primary">${escapeHtml(t("exportMirror"))}</button>
@@ -370,13 +451,14 @@ async function openSettings(activeTab = "sources") {
 
     body.innerHTML = `
       <div class="kv-table">
-        <div class="kv-row"><span class="kv-key">Installed apps total</span><span class="kv-val">${formatBytes(storage?.total_apps_bytes || 0)}</span></div>
-        <div class="kv-row"><span class="kv-key">Staging cache</span><span class="kv-val" id="stagingSizeVal">${formatBytes(storage?.staging_bytes || 0)}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("installedAppsTotal"))}</span><span class="kv-val">${formatBytes(storage?.total_apps_bytes || 0)}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("stagingCache"))}</span><span class="kv-val" id="stagingSizeVal">${formatBytes(storage?.staging_bytes || 0)}</span></div>
       </div>
       <div class="actions">
-        <button id="openAppsBtn" class="btn">Open apps folder</button>
-        <button id="openDataBtn" class="btn">Open config folder</button>
-        <button id="clearCacheBtn" class="btn btn-danger">Clear staging cache</button>
+        <button id="openAppsBtn" class="btn">${escapeHtml(t("openAppsFolder"))}</button>
+        <button id="openDataBtn" class="btn">${escapeHtml(t("openConfigFolder"))}</button>
+        <button id="openLogsBtn" class="btn">${escapeHtml(t("openLogsFolder"))}</button>
+        <button id="clearCacheBtn" class="btn btn-danger">${escapeHtml(t("clearStagingCache"))}</button>
       </div>
       <div id="storageStatus" class="hint"></div>
       <div class="kv-table">
@@ -395,6 +477,9 @@ async function openSettings(activeTab = "sources") {
     body.querySelector("#openDataBtn").onclick = () => {
       if (storage?.data_dir) invoke("open_path", { path: storage.data_dir });
     };
+    body.querySelector("#openLogsBtn").onclick = () => {
+      invoke("open_logs_dir").catch((err) => setStatus(`Error: ${err}`, true));
+    };
     const clearBtn = body.querySelector("#clearCacheBtn");
     clearBtn.onclick = async () => {
       await runAction("Clearing staging cache...", clearBtn, async () => {
@@ -408,9 +493,9 @@ async function openSettings(activeTab = "sources") {
   } else if (activeTab === "updates") {
     body.innerHTML = `
       <div class="kv-table">
-        <div class="kv-row"><span class="kv-key">Launcher version</span><span class="kv-val">v${escapeHtml(launcherInfo?.version || "-")}</span></div>
-        <div class="kv-row"><span class="kv-key">Platform</span><span class="kv-val">${escapeHtml(launcherInfo ? `${launcherInfo.os}-${launcherInfo.arch}` : "-")}</span></div>
-        <div class="kv-row"><span class="kv-key">Update endpoint</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(launcherInfo?.updater_endpoint || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("launcherVersion"))}</span><span class="kv-val">v${escapeHtml(launcherInfo?.version || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("platformLabel"))}</span><span class="kv-val">${escapeHtml(launcherInfo ? `${launcherInfo.os}-${launcherInfo.arch}` : "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("updateEndpoint"))}</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(launcherInfo?.updater_endpoint || "-")}</span></div>
       </div>
       <div class="actions">
         <button id="checkUpdBtn" class="btn btn-primary">Check for updates</button>
@@ -568,6 +653,7 @@ async function loadDashboard() {
     setStatus(
       `${t("registryLabel")}: ${dashboard.source} · ${sigBadge} · ${dashboard.registry.apps.length} ${t("appsShort")}`
     );
+    updateAllToolbarButton();
     render();
   });
 }
@@ -910,16 +996,59 @@ function openDetails(app, inst, activeTab = "overview") {
         </div>
       `;
     } else if (activeTab === "manage" && inst) {
+      const vers = Array.isArray(inst.installed_versions) && inst.installed_versions.length
+        ? inst.installed_versions
+        : [inst.current_version];
+      const verRows = vers
+        .map((v) => {
+          const isActive = v === inst.current_version;
+          return `
+            <div class="kv-row">
+              <span class="kv-key">v${escapeHtml(v)}</span>
+              <span class="kv-val" style="display:flex;gap:6px;align-items:center">
+                ${
+                  isActive
+                    ? `<span class="pill pill-installed">${escapeHtml(t("activePill"))}</span>`
+                    : `<button class="btn btn-sm" data-switch-ver="${escapeHtml(v)}">${escapeHtml(t("useVersion"))}</button>
+                       <button class="btn btn-sm btn-danger" data-remove-ver="${escapeHtml(v)}">${escapeHtml(t("removeVersion"))}</button>`
+                }
+              </span>
+            </div>
+          `;
+        })
+        .join("");
       body.innerHTML = `
+        <h3 class="section-title" style="margin-top:0">${escapeHtml(t("installedVersions"))}</h3>
+        <div class="kv-table" style="margin-bottom:14px">${verRows}</div>
         <label>
-          <span class="section-title">Launch options</span>
+          <span class="section-title">${escapeHtml(t("launchOptions"))}</span>
           <input id="argsInput" value="${escapeHtml(inst.launch_args || "")}" placeholder='--flag "value"' />
         </label>
         <div class="actions">
-          <button id="saveArgsBtn" class="btn btn-primary">Save options</button>
-          <button id="uninstallBtn" class="btn btn-danger">Uninstall</button>
+          <button id="saveArgsBtn" class="btn btn-primary">${escapeHtml(t("saveOptions"))}</button>
+          <button id="uninstallBtn" class="btn btn-danger">${escapeHtml(t("uninstall"))}</button>
         </div>
       `;
+      body.querySelectorAll("[data-switch-ver]").forEach((btn) => {
+        btn.onclick = async () => {
+          const version = btn.dataset.switchVer;
+          await runAction(`Switching ${app.name} to ${version}...`, btn, async () => {
+            await invoke("switch_app_version", { appId: app.id, version });
+            await loadDashboard();
+            openDetails(app, dashboard?.state?.apps?.[app.id] || inst, "manage");
+          });
+        };
+      });
+      body.querySelectorAll("[data-remove-ver]").forEach((btn) => {
+        btn.onclick = async () => {
+          const version = btn.dataset.removeVer;
+          await runAction(`Removing ${app.name} ${version}...`, btn, async () => {
+            await invoke("remove_app_version", { appId: app.id, version });
+            await loadDashboard();
+            openDetails(app, dashboard?.state?.apps?.[app.id] || inst, "manage");
+          });
+        };
+      });
       const saveBtn = body.querySelector("#saveArgsBtn");
       saveBtn.onclick = async () => {
         const args = body.querySelector("#argsInput").value;
@@ -1036,4 +1165,12 @@ attachProgressListener();
   applyStaticLabels();
   await loadDashboard();
   checkSelfUpdate();
+
+  // Periodic background check every 30 minutes while running in the tray
+  const BG_CHECK_MS = 30 * 60 * 1000;
+  setInterval(async () => {
+    if (mirrorExportRunning || activeInstalls.size > 0) return;
+    await loadDashboard();
+    await checkSelfUpdate();
+  }, BG_CHECK_MS);
 })();
