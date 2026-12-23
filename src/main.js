@@ -1165,4 +1165,12 @@ attachProgressListener();
   applyStaticLabels();
   await loadDashboard();
   checkSelfUpdate();
+
+  // Periodic background check every 30 minutes while running in the tray
+  const BG_CHECK_MS = 30 * 60 * 1000;
+  setInterval(async () => {
+    if (mirrorExportRunning || activeInstalls.size > 0) return;
+    await loadDashboard();
+    await checkSelfUpdate();
+  }, BG_CHECK_MS);
 })();
