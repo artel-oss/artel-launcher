@@ -140,6 +140,43 @@ function applyStaticLabels() {
   if (allTab) allTab.textContent = t("allApps");
   const instTab = document.querySelector('[data-tab="installed"]');
   if (instTab) instTab.textContent = t("installed");
+  updateAllToolbarButton();
+}
+
+function getPendingUpdates() {
+  if (!dashboard) return [];
+  const installedMap = dashboard.state?.apps || {};
+  return dashboard.registry.apps
+    .map((app) => {
+      const inst = installedMap[app.id];
+      const latest = app.versions?.[0];
+      if (!inst || !latest || inst.current_version === latest.version) return null;
+      return { app, version: latest.version };
+    })
+    .filter(Boolean);
+}
+
+function updateAllToolbarButton() {
+  const btn = document.getElementById("updateAllBtn");
+  if (!btn) return;
+  const pending = getPendingUpdates();
+  if (pending.length === 0) {
+    btn.hidden = true;
+    return;
+  }
+  btn.textContent = `${t("updateAll")} (${pending.length})`;
+  btn.hidden = false;
+  btn.disabled = activeInstalls.size > 0;
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      for (const item of getPendingUpdates()) {
+        await performInstall(item.app, item.version, null);
+      }
+    } finally {
+      updateAllToolbarButton();
+    }
+  };
 }
 
 function getInvoke() {
@@ -616,6 +653,7 @@ async function loadDashboard() {
     setStatus(
       `${t("registryLabel")}: ${dashboard.source} · ${sigBadge} · ${dashboard.registry.apps.length} ${t("appsShort")}`
     );
+    updateAllToolbarButton();
     render();
   });
 }
