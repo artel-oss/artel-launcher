@@ -725,9 +725,15 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
-            if std::env::args().any(|a| a == "--minimized") {
-                if let Some(w) = app.get_webview_window("main") {
+            if let Some(w) = app.get_webview_window("main") {
+                if std::env::args().any(|a| a == "--minimized") {
                     let _ = w.hide();
+                } else {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_always_on_top(true);
+                    let _ = w.set_focus();
+                    let _ = w.set_always_on_top(false);
                 }
             }
             Ok(())
