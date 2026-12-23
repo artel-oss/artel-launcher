@@ -62,6 +62,7 @@ fn offline_mirror_export_load_and_install_verifies_sha256() {
     let cfg = LauncherConfig {
         registry_source: mirror_dir.to_string_lossy().to_string(),
         locale: "auto".to_string(),
+        mirror_dir: String::new(),
     };
     core.save_config(&cfg).unwrap();
     let loaded_cfg = core.load_config().unwrap();
