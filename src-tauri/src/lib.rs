@@ -211,6 +211,20 @@ fn set_locale(app_state: State<'_, AppState>, locale: String) -> Result<Launcher
     Ok(config)
 }
 
+#[tauri::command]
+fn set_mirror_dir(
+    app_state: State<'_, AppState>,
+    mirror_dir: String,
+) -> Result<LauncherConfig, String> {
+    let mut config = app_state.core.load_config().unwrap_or_default();
+    config.mirror_dir = mirror_dir.trim().to_string();
+    app_state
+        .core
+        .save_config(&config)
+        .map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
 #[derive(Clone, Serialize)]
 struct MirrorProgress {
     label: String,
@@ -230,7 +244,11 @@ async fn export_mirror(
     if trimmed.is_empty() {
         return Err("Destination folder is required".to_string());
     }
-    let config = app_state.core.load_config().map_err(|e| e.to_string())?;
+    let mut config = app_state.core.load_config().unwrap_or_default();
+    if config.mirror_dir != trimmed {
+        config.mirror_dir = trimmed.to_string();
+        let _ = app_state.core.save_config(&config);
+    }
     let (registry, _) = app_state
         .core
         .load_registry_from_source(&config.registry_source)
@@ -508,6 +526,7 @@ pub fn run() {
             get_config,
             set_registry_source,
             set_locale,
+            set_mirror_dir,
             get_autostart,
             set_autostart,
             export_mirror,
