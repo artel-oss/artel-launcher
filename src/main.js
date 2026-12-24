@@ -151,13 +151,17 @@ function applyStaticLabels() {
   updateAllToolbarButton();
 }
 
+function latestInstallableVersion(app) {
+  return (app?.versions || []).find((v) => Array.isArray(v.artifacts) && v.artifacts.length > 0) || null;
+}
+
 function getPendingUpdates() {
   if (!dashboard) return [];
   const installedMap = dashboard.state?.apps || {};
   return dashboard.registry.apps
     .map((app) => {
       const inst = installedMap[app.id];
-      const latest = app.versions?.[0];
+      const latest = latestInstallableVersion(app);
       if (!inst || !latest || inst.current_version === latest.version) return null;
       return { app, version: latest.version };
     })
@@ -177,11 +181,14 @@ function updateAllToolbarButton() {
   btn.disabled = activeInstalls.size > 0;
   btn.onclick = async () => {
     btn.disabled = true;
+    updateAllCancelled = false;
     try {
       for (const item of getPendingUpdates()) {
+        if (updateAllCancelled) break;
         await performInstall(item.app, item.version, null);
       }
     } finally {
+      updateAllCancelled = false;
       updateAllToolbarButton();
     }
   };
@@ -202,7 +209,10 @@ let currentTab = "all";
 let query = "";
 const downloadProgress = new Map();
 const activeInstalls = new Set();
+const cancellingInstalls = new Set();
 let mirrorExportRunning = false;
+let mirrorCancelRequested = false;
+let updateAllCancelled = false;
 let modalRenderId = 0;
 
 function attachProgressListener() {
@@ -341,7 +351,7 @@ async function openSettings(activeTab = "sources") {
       </label>
       <div class="actions">
         <button id="exportMirrorBtn" class="btn btn-primary">${escapeHtml(t("exportMirror"))}</button>
-        <button id="cancelMirrorBtn" class="btn btn-danger" ${mirrorExportRunning ? "" : "hidden"}>${escapeHtml(t("cancel"))}</button>
+        <button id="cancelMirrorBtn" class="btn btn-danger" ${mirrorExportRunning ? "" : "hidden"} ${mirrorCancelRequested ? "disabled" : ""}>${escapeHtml(mirrorCancelRequested ? t("cancelling") : t("cancel"))}</button>
       </div>
       <div id="mirrorProgressWrap" class="progress-wrap" ${mirrorExportRunning ? "" : "hidden"}>
         <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
@@ -351,6 +361,10 @@ async function openSettings(activeTab = "sources") {
 
     const localeSelect = body.querySelector("#localeSelect");
     localeSelect.onchange = async () => {
+      const savedSource = body.querySelector("#sourceInput")?.value;
+      const savedMirrorDir = body.querySelector("#mirrorDirInput")?.value;
+      const savedLatestOnly = body.querySelector("#latestOnlyChk")?.checked;
+      const savedCurrentOsOnly = body.querySelector("#currentOsOnlyChk")?.checked;
       localeSetting = localeSelect.value;
       applyStaticLabels();
       render();
@@ -360,7 +374,15 @@ async function openSettings(activeTab = "sources") {
         setStatus(`Error: ${err}`, true);
       }
       if (reqId === modalRenderId && modalEl.open) {
-        openSettings("sources");
+        await openSettings("sources");
+        const sIn = document.getElementById("sourceInput");
+        if (sIn && savedSource !== undefined) sIn.value = savedSource;
+        const mIn = document.getElementById("mirrorDirInput");
+        if (mIn && savedMirrorDir !== undefined) mIn.value = savedMirrorDir;
+        const lChk = document.getElementById("latestOnlyChk");
+        if (lChk && savedLatestOnly !== undefined) lChk.checked = savedLatestOnly;
+        const oChk = document.getElementById("currentOsOnlyChk");
+        if (oChk && savedCurrentOsOnly !== undefined) oChk.checked = savedCurrentOsOnly;
       }
     };
     const autostartChk = body.querySelector("#autostartChk");
@@ -397,15 +419,21 @@ async function openSettings(activeTab = "sources") {
     const exportBtn = body.querySelector("#exportMirrorBtn");
     const cancelMirrorBtn = body.querySelector("#cancelMirrorBtn");
     exportBtn.disabled = mirrorExportRunning;
+    saveBtn.disabled = mirrorExportRunning;
+    resetBtn.disabled = mirrorExportRunning;
+    mirrorDirInput.disabled = mirrorExportRunning;
 
     cancelMirrorBtn.onclick = async () => {
+      mirrorCancelRequested = true;
       cancelMirrorBtn.disabled = true;
+      cancelMirrorBtn.textContent = t("cancelling");
       const ms = document.getElementById("mirrorStatus");
       if (ms) ms.textContent = t("cancelling");
       setStatus(t("cancelling"));
       try {
         await invoke("cancel_export_mirror");
       } catch (err) {
+        mirrorCancelRequested = false;
         setStatus(`Error: ${err}`, true);
         const cb = document.getElementById("cancelMirrorBtn");
         if (cb) {
@@ -437,7 +465,11 @@ async function openSettings(activeTab = "sources") {
         return;
       }
       mirrorExportRunning = true;
+      mirrorCancelRequested = false;
       refreshBtn.disabled = true;
+      saveBtn.disabled = true;
+      resetBtn.disabled = true;
+      mirrorDirInput.disabled = true;
       const cbStart = document.getElementById("cancelMirrorBtn");
       if (cbStart) {
         cbStart.hidden = false;
@@ -475,15 +507,18 @@ async function openSettings(activeTab = "sources") {
           throw err;
         } finally {
           mirrorExportRunning = false;
+          mirrorCancelRequested = false;
           refreshBtn.disabled = false;
+          for (const id of ["saveSourceBtn", "resetSourceBtn", "mirrorDirInput", "exportMirrorBtn"]) {
+            const el = document.getElementById(id);
+            if (el) el.disabled = false;
+          }
           const cb = document.getElementById("cancelMirrorBtn");
           if (cb) {
             cb.hidden = true;
             cb.disabled = false;
             cb.textContent = t("cancel");
           }
-          const eb = document.getElementById("exportMirrorBtn");
-          if (eb) eb.disabled = false;
         }
       });
     };
@@ -533,7 +568,9 @@ async function openSettings(activeTab = "sources") {
       invoke("open_logs_dir").catch((err) => setStatus(`Error: ${err}`, true));
     };
     const clearBtn = body.querySelector("#clearCacheBtn");
+    clearBtn.disabled = activeInstalls.size > 0 || mirrorExportRunning;
     clearBtn.onclick = async () => {
+      if (activeInstalls.size > 0 || mirrorExportRunning) return;
       await runAction("Clearing staging cache...", clearBtn, async () => {
         const freed = await invoke("clear_staging_cache");
         const msg = `Cleared staging cache (${formatBytes(freed)} freed).`;
@@ -589,7 +626,12 @@ async function openSettings(activeTab = "sources") {
     installBtn.onclick = async () => {
       updStatus.textContent = "Downloading signed launcher update...";
       await runAction("Downloading signed launcher update...", installBtn, async () => {
-        await invoke("install_launcher_update");
+        try {
+          await invoke("install_launcher_update");
+        } catch (err) {
+          updStatus.textContent = `Install failed: ${err}`;
+          throw err;
+        }
       });
     };
   }
@@ -616,6 +658,7 @@ async function performInstall(app, version, btn) {
     if (!res.ok) installErr = res.error;
   } finally {
     activeInstalls.delete(app.id);
+    cancellingInstalls.delete(app.id);
     downloadProgress.delete(app.id);
     await loadDashboard();
     if (installErr !== null) {
@@ -726,12 +769,11 @@ async function runAction(label, btn, fn) {
 }
 
 async function loadDashboard() {
-  if (mirrorExportRunning) return;
   if (!getInvoke()) {
     setStatus("Run inside Tauri runtime (withGlobalTauri missing).", true);
     return;
   }
-  await runAction("Loading registry...", refreshBtn, async () => {
+  await runAction("Loading registry...", mirrorExportRunning ? null : refreshBtn, async () => {
     dashboard = await invoke("load_dashboard");
     const sigBadge = dashboard.signature_verified ? t("sigSigned") : t("sigUnsigned");
     setStatus(
@@ -755,7 +797,7 @@ function renderAppIcon(app) {
   let hash = 0;
   for (const ch of String(app.id || cleanName)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
   const bg = palette[hash % palette.length];
-  if (app.icon && /^https?:\/\//i.test(app.icon)) {
+  if (app.icon && /^https:\/\//i.test(app.icon)) {
     return `<span class="app-icon" style="background:${bg}" data-fallback="${escapeHtml(initial)}"><img src="${escapeHtml(app.icon)}" alt="" /></span>`;
   }
   return `<span class="app-icon" style="background:${bg}">${escapeHtml(initial)}</span>`;
@@ -822,7 +864,7 @@ function render() {
 
   for (const app of items) {
     const inst = installedMap[app.id];
-    const latest = (app.versions || [])[0];
+    const latest = latestInstallableVersion(app);
     const hasUpdate = inst && latest && inst.current_version !== latest.version;
     const isRunning = running.has(app.id);
     const size = formatSize(latest);
@@ -863,17 +905,22 @@ function render() {
       b.disabled = isBusy || !latest?.version;
       actions.appendChild(b);
       if (isBusy) {
-        const cBtn = button(t("cancel"), "btn btn-danger", async () => {
+        const isCancelling = cancellingInstalls.has(app.id);
+        const cBtn = button(isCancelling ? t("cancelling") : t("cancel"), "btn btn-danger", async () => {
+          cancellingInstalls.add(app.id);
+          updateAllCancelled = true;
           cBtn.disabled = true;
           cBtn.textContent = t("cancelling");
           try {
             await invoke("cancel_install_app", { appId: app.id });
           } catch (err) {
+            cancellingInstalls.delete(app.id);
             setStatus(`Error: ${err}`, true);
             cBtn.disabled = false;
             cBtn.textContent = t("cancel");
           }
         });
+        cBtn.disabled = isCancelling;
         actions.appendChild(cBtn);
       }
     } else {
@@ -952,7 +999,7 @@ function formatDate(iso) {
 function openDetails(app, inst, activeTab = "overview") {
   const reqId = ++modalRenderId;
   const versions = Array.isArray(app.versions) ? app.versions : [];
-  const latest = versions[0];
+  const latest = latestInstallableVersion(app);
   const running = new Set(dashboard?.running_ids || []);
   const isRunning = running.has(app.id);
   const hasUpdate = inst && latest && inst.current_version !== latest.version;
@@ -1235,9 +1282,10 @@ function openDetails(app, inst, activeTab = "overview") {
       uninstallBtn.onclick = async () => {
         if (manageBusy) return;
         const purge = Boolean(purgeDataChk?.checked);
+        const safeName = String(app.name || app.id).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 80);
         const msg = (purge ? t("confirmUninstallPurge") : t("confirmUninstall")).replace(
           "{app}",
-          app.name
+          safeName
         );
         if (!window.confirm(msg)) return;
         setManageLocked(true);
