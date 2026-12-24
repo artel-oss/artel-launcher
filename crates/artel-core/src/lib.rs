@@ -178,7 +178,7 @@ pub fn is_safe_id(id: &str) -> bool {
 }
 
 pub fn is_safe_rel_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
         return false;
     }
     let path = Path::new(rel);
@@ -193,6 +193,124 @@ pub fn is_safe_rel_path(rel: &str) -> bool {
     })
 }
 
+pub const MAX_SIG_BYTES: usize = 16 * 1024;
+pub const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MAX_EXTRACT_ENTRIES: usize = 50_000;
+
+pub fn is_safe_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn validate_app_entry(app: &AppEntry) -> Result<()> {
+    validate_app_entry_with_mirror(app, None)
+}
+
+pub fn validate_app_entry_with_mirror(app: &AppEntry, mirror_dir: Option<&Path>) -> Result<()> {
+    if !is_safe_id(&app.id) {
+        return Err(ArtelError::InvalidRegistry(format!(
+            "unsafe app id '{}'",
+            app.id
+        )));
+    }
+    if let Some(hu) = &app.health_url {
+        if !is_http_url(hu) || hu.chars().any(|c| c.is_control()) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe health_url '{hu}' in '{}'",
+                app.id
+            )));
+        }
+    }
+    if let Some(icon) = &app.icon {
+        if !icon.starts_with("https://") || icon.chars().any(|c| c.is_control()) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe icon '{icon}' in '{}'",
+                app.id
+            )));
+        }
+    }
+    for pf in &app.preserve_files {
+        if !is_safe_rel_path(pf) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe preserve_files path '{pf}' in '{}'",
+                app.id
+            )));
+        }
+    }
+    for ver in &app.versions {
+        if !is_safe_version(&ver.version) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe version '{}' in '{}'",
+                ver.version, app.id
+            )));
+        }
+        for art in &ver.artifacts {
+            if !is_safe_rel_path(&art.entry) {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "unsafe entry '{}' in '{}'",
+                    art.entry, app.id
+                )));
+            }
+            if !art.url.is_empty() {
+                if art.url.chars().any(|c| c.is_control()) {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "unsafe artifact url in '{}'",
+                        app.id
+                    )));
+                }
+                if is_http_url(&art.url) {
+                    let parsed = reqwest::Url::parse(&art.url).map_err(|_| {
+                        ArtelError::InvalidRegistry(format!(
+                            "invalid artifact url '{}' in '{}'",
+                            art.url, app.id
+                        ))
+                    })?;
+                    let is_loopback = matches!(
+                        parsed.host_str(),
+                        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+                    );
+                    if parsed.scheme() == "http" && !is_loopback {
+                        return Err(ArtelError::InvalidRegistry(format!(
+                            "insecure artifact url '{}' in '{}'",
+                            art.url, app.id
+                        )));
+                    }
+                } else if !is_safe_rel_path(&art.url) {
+                    let allowed_local = mirror_dir.is_some_and(|root| {
+                        let Ok(canon_root) = fs::canonicalize(root) else {
+                            return false;
+                        };
+                        let Ok(canon_art) = fs::canonicalize(&art.url) else {
+                            return false;
+                        };
+                        canon_art.starts_with(&canon_root) && canon_art.is_file()
+                    });
+                    if !allowed_local {
+                        // Reject absolute local/UNC paths outside the configured mirror dir.
+                        return Err(ArtelError::InvalidRegistry(format!(
+                            "unsafe artifact path '{}' in '{}'",
+                            art.url, app.id
+                        )));
+                    }
+                }
+            }
+            if let Some(sha) = &art.sha256 {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "invalid sha256 '{sha}' in '{}'",
+                        app.id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_registry(reg: &Registry) -> Result<()> {
     if reg.apps.len() > MAX_REGISTRY_APPS {
         return Err(ArtelError::InvalidRegistry(format!(
@@ -201,40 +319,7 @@ pub fn validate_registry(reg: &Registry) -> Result<()> {
         )));
     }
     for app in &reg.apps {
-        if !is_safe_id(&app.id) {
-            return Err(ArtelError::InvalidRegistry(format!(
-                "unsafe app id '{}'",
-                app.id
-            )));
-        }
-        for pf in &app.preserve_files {
-            if !is_safe_rel_path(pf) {
-                return Err(ArtelError::InvalidRegistry(format!(
-                    "unsafe preserve_files path '{pf}' in '{}'",
-                    app.id
-                )));
-            }
-        }
-        for ver in &app.versions {
-            if ver.version.is_empty()
-                || ver.version.contains("..")
-                || ver.version.contains('/')
-                || ver.version.contains('\\')
-            {
-                return Err(ArtelError::InvalidRegistry(format!(
-                    "unsafe version '{}' in '{}'",
-                    ver.version, app.id
-                )));
-            }
-            for art in &ver.artifacts {
-                if !is_safe_rel_path(&art.entry) {
-                    return Err(ArtelError::InvalidRegistry(format!(
-                        "unsafe entry '{}' in '{}'",
-                        art.entry, app.id
-                    )));
-                }
-            }
-        }
+        validate_app_entry(app)?;
     }
     Ok(())
 }
@@ -268,6 +353,8 @@ pub struct MirrorReport {
     pub artifacts_exported: usize,
     pub launcher_exported: bool,
     pub manifest_path: String,
+    #[serde(default)]
+    pub failed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,9 +392,15 @@ pub struct InstalledApp {
     pub installed_versions: Vec<String>,
     pub entry: String,
     #[serde(default)]
+    pub version_entries: BTreeMap<String, String>,
+    #[serde(default)]
     pub launch_args: String,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub pid_start_time: Option<u64>,
+    #[serde(default)]
+    pub pid_exe: Option<String>,
 }
 
 pub fn legacy_data_dir() -> PathBuf {
@@ -403,8 +496,14 @@ pub fn migrate_dirs(legacy_dir: &Path, new_data_dir: &Path, new_apps_dir: &Path)
         for dir_name in ["logs", "staging"] {
             let src = legacy_dir.join(dir_name);
             let dst = new_data_dir.join(dir_name);
-            if src.exists() && !dst.exists() {
-                let _ = move_entry_best_effort(&src, &dst);
+            if src.exists() {
+                if !dst.exists() {
+                    let _ = move_entry_best_effort(&src, &dst);
+                } else if src.is_dir() && dst.is_dir() {
+                    if copy_dir_all_recursive(&src, &dst).is_ok() {
+                        let _ = fs::remove_dir_all(&src);
+                    }
+                }
             }
         }
     }
@@ -416,9 +515,14 @@ pub fn migrate_dirs(legacy_dir: &Path, new_data_dir: &Path, new_apps_dir: &Path)
         }
         if let Ok(entries) = fs::read_dir(&old_apps) {
             for entry in entries.flatten() {
+                let src = entry.path();
                 let dst = new_apps_dir.join(entry.file_name());
                 if !dst.exists() {
-                    let _ = move_entry_best_effort(&entry.path(), &dst);
+                    let _ = move_entry_best_effort(&src, &dst);
+                } else if src.is_dir() && dst.is_dir() {
+                    if copy_dir_all_recursive(&src, &dst).is_ok() {
+                        let _ = fs::remove_dir_all(&src);
+                    }
                 }
             }
         }
@@ -449,7 +553,12 @@ pub fn app_user_data_dirs(app_id: &str, app_name: &str) -> Vec<PathBuf> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    if clean_name.is_empty() {
+    if clean_name.is_empty()
+        || matches!(
+            clean_name.to_ascii_lowercase().as_str(),
+            "launcher" | "apps" | "artel"
+        )
+    {
         return Vec::new();
     }
 
@@ -529,6 +638,8 @@ impl LauncherCore {
     pub fn new(data_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("artel-launcher/0.1.0")
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_default();
         Self {
@@ -563,9 +674,18 @@ impl LauncherCore {
 
     pub fn save_config(&self, config: &LauncherConfig) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        let tmp = self.data_dir.join("config.json.tmp");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .data_dir
+            .join(format!("config.json.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
-        fs::rename(tmp, self.config_path())?;
+        if let Err(err) = fs::rename(&tmp, self.config_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -624,15 +744,42 @@ impl LauncherCore {
         if !path.exists() {
             return Ok(LauncherState::default());
         }
-        let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let raw = fs::read_to_string(&path)?;
+        match serde_json::from_str(&raw) {
+            Ok(st) => Ok(st),
+            Err(err) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let backup = self.data_dir.join(format!("state.json.corrupt-{ts}"));
+                let _ = fs::rename(&path, &backup);
+                self.log_event(
+                    "ERROR",
+                    &format!(
+                        "Corrupt state.json quarantined to {}: {err}",
+                        backup.display()
+                    ),
+                );
+                Ok(LauncherState::default())
+            }
+        }
     }
 
     pub fn save_state(&self, state: &LauncherState) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        let tmp = self.data_dir.join("state.json.tmp");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .data_dir
+            .join(format!("state.json.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
-        fs::rename(tmp, self.state_path())?;
+        if let Err(err) = fs::rename(&tmp, self.state_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -690,24 +837,45 @@ impl LauncherCore {
         let mut sig_opt = None;
         if let Some(pk) = pubkey {
             let sig_url = format!("{url}.sig");
-            if let Ok(sig_resp) = self.http.get(&sig_url).send().await {
-                if sig_resp.status().is_success() {
+            match self.http.get(&sig_url).send().await {
+                Ok(sig_resp) if sig_resp.status().is_success() => {
                     let sig_is_html = sig_resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-                    if let Ok(sig_text) = sig_resp.text().await {
-                        if sig_is_html || sig_text.trim_start().starts_with('<') {
-                            return Err(ArtelError::InvalidRegistry(
-                                "received HTML instead of signature (possible proxy/firewall block)"
-                                    .to_string(),
-                            ));
+                    if let Some(len) = sig_resp.content_length() {
+                        if len as usize > MAX_SIG_BYTES {
+                            return Err(ArtelError::InvalidSignature(format!(
+                                "signature exceeds {MAX_SIG_BYTES} bytes ({len})"
+                            )));
                         }
-                        verify_registry_signature(&bytes, &sig_text, pk)?;
-                        sig_opt = Some(sig_text);
                     }
+                    let sig_bytes = sig_resp.bytes().await?;
+                    if sig_bytes.len() > MAX_SIG_BYTES {
+                        return Err(ArtelError::InvalidSignature(format!(
+                            "signature exceeds {MAX_SIG_BYTES} bytes ({})",
+                            sig_bytes.len()
+                        )));
+                    }
+                    let sig_text = String::from_utf8(sig_bytes.to_vec()).map_err(|_| {
+                        ArtelError::InvalidSignature("signature is not valid UTF-8".to_string())
+                    })?;
+                    if sig_is_html || sig_text.trim_start().starts_with('<') {
+                        return Err(ArtelError::InvalidRegistry(
+                            "received HTML instead of signature (possible proxy/firewall block)"
+                                .to_string(),
+                        ));
+                    }
+                    verify_registry_signature(&bytes, &sig_text, pk)?;
+                    sig_opt = Some(sig_text);
                 }
+                Ok(_) | Err(_) if require_signature => {
+                    return Err(ArtelError::InvalidSignature(
+                        "failed to fetch required registry.json.sig".to_string(),
+                    ));
+                }
+                _ => {}
             }
             if require_signature && sig_opt.is_none() {
                 return Err(ArtelError::InvalidSignature(
@@ -795,18 +963,29 @@ impl LauncherCore {
     pub async fn load_registry_with_meta(&self, source: &str) -> Result<(Registry, String, bool)> {
         let trimmed = source.trim();
         if is_http_url(trimmed) {
+            let normalized = reqwest::Url::parse(trimmed)
+                .ok()
+                .map(|mut u| {
+                    u.set_query(None);
+                    u.set_fragment(None);
+                    u.to_string()
+                })
+                .unwrap_or_else(|| trimmed.to_string());
+            let is_official = normalized.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL)
+                || normalized.eq_ignore_ascii_case(FALLBACK_REGISTRY_URL);
+            let fetch_url = if is_official { normalized.as_str() } else { trimmed };
             let mut primary = self
-                .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, false)
+                .fetch_registry_bytes_verified(fetch_url, DEFAULT_REGISTRY_PUBKEY, is_official)
                 .await;
             if primary.is_err()
                 && !matches!(primary, Err(ArtelError::InvalidSignature(_)))
-                && trimmed == DEFAULT_REGISTRY_URL
+                && normalized.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL)
             {
                 primary = self
                     .fetch_registry_bytes_verified(
                         FALLBACK_REGISTRY_URL,
                         DEFAULT_REGISTRY_PUBKEY,
-                        false,
+                        true,
                     )
                     .await;
             }
@@ -827,6 +1006,9 @@ impl LauncherCore {
                             let _ = fs::rename(sig_tmp, sig_cache);
                         }
                     } else {
+                        // Safe: official/fallback URLs have require_signature=true and fail above
+                        // before reaching cache write. Removing stale .sig here prevents offline
+                        // fallback failures after switching from official to unsigned custom feeds.
                         let _ = fs::remove_file(sig_cache);
                     }
                     Ok((reg, "remote".to_string(), verified))
@@ -838,7 +1020,7 @@ impl LauncherCore {
                         let (reg, verified) = self.load_registry_file_with_meta(
                             &cache,
                             DEFAULT_REGISTRY_PUBKEY,
-                            false,
+                            is_official,
                         )?;
                         Ok((reg, "cache".to_string(), verified))
                     } else {
@@ -847,8 +1029,14 @@ impl LauncherCore {
                 }
             }
         } else {
-            let clean = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
-            let raw_path = PathBuf::from(clean);
+            let raw_path = if trimmed.starts_with("file://") {
+                reqwest::Url::parse(trimmed)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .unwrap_or_else(|| PathBuf::from(trimmed.strip_prefix("file:///").unwrap_or(trimmed)))
+            } else {
+                PathBuf::from(trimmed)
+            };
             let (base_dir, reg_path) = if raw_path.is_dir() {
                 (raw_path.clone(), raw_path.join("registry.json"))
             } else {
@@ -956,129 +1144,50 @@ impl LauncherCore {
             }
         }
 
-        let mut mirrored_apps = Vec::new();
-        let mut artifacts_exported = 0usize;
+        let mut mirrored_apps: Vec<AppEntry> = Vec::with_capacity(registry.apps.len());
+        struct MirrorJob {
+            app_idx: usize,
+            ver_idx: usize,
+            art_idx: usize,
+            idx: usize,
+            app_id: String,
+            ver_str: String,
+            art: Artifact,
+        }
+        let mut jobs: Vec<MirrorJob> = Vec::new();
+        let mut next_idx = 0usize;
 
-        for app in &registry.apps {
-            let mut mirrored_versions = Vec::new();
+        for (app_idx, app) in registry.apps.iter().enumerate() {
+            let mut mirrored_versions = Vec::with_capacity(app.versions.len());
             for (ver_idx, ver) in app.versions.iter().enumerate() {
+                mirrored_versions.push(VersionEntry {
+                    version: ver.version.clone(),
+                    released_at: ver.released_at.clone(),
+                    notes: ver.notes.clone(),
+                    artifacts: Vec::new(),
+                });
                 if latest_only && ver_idx > 0 {
-                    // Preserve release notes metadata for offline history without downloading old archives.
-                    mirrored_versions.push(VersionEntry {
-                        version: ver.version.clone(),
-                        released_at: ver.released_at.clone(),
-                        notes: ver.notes.clone(),
-                        artifacts: Vec::new(),
-                    });
                     continue;
                 }
-                let mut mirrored_artifacts = Vec::new();
-                for art in &ver.artifacts {
-                    check_cancel(&cancel)?;
+                for (art_idx, art) in ver.artifacts.iter().enumerate() {
                     if current_os_only
                         && !(art.os == current_os() && art.arch == current_arch())
                         && !(art.os == "any" && art.arch == "any")
                     {
                         continue;
                     }
-                    let idx = artifacts_exported + 1;
-                    let filename = artifact_filename(&art.url, &app.id, &ver.version, &art.kind);
-                    let rel_path = format!("artifacts/{}/{}/{}", app.id, ver.version, filename)
-                        .replace('\\', "/");
-                    let final_path = dest_dir.join(&rel_path);
-                    let stage_path =
-                        local_staging.join(format!("{}-{}-{}", app.id, ver.version, filename));
-
-                    let (size_now, sha256) = if final_path.exists() {
-                        let existing_size = fs::metadata(&final_path)?.len();
-                        let sha = if let Some(cached) =
-                            existing_hashes.get(&(rel_path.clone(), existing_size))
-                        {
-                            cached.clone()
-                        } else {
-                            on_progress(
-                                format!("[{idx}/{total_count}] Hashing {} {}", app.id, ver.version),
-                                0,
-                                existing_size,
-                            );
-                            let fp = final_path.clone();
-                            tokio::task::spawn_blocking(move || sha256_file(&fp))
-                                .await
-                                .map_err(|e| ArtelError::Io(io::Error::other(e)))??
-                        };
-                        (existing_size, sha)
-                    } else {
-                        let label = format!("[{idx}/{total_count}] {} {}", app.id, ver.version);
-                        let dl_res = self
-                            .download_file_cancellable(
-                                &art.url,
-                                &stage_path,
-                                art.size,
-                                cancel.as_deref(),
-                                &mut |done, total| {
-                                    on_progress(label.clone(), done, total);
-                                },
-                            )
-                            .await;
-                        if let Err(err) = dl_res {
-                            let _ = fs::remove_file(&stage_path);
-                            let _ = fs::remove_dir_all(&local_staging);
-                            return Err(err);
-                        }
-                        check_cancel(&cancel)?;
-
-                        let sp_hash = stage_path.clone();
-                        let sha = tokio::task::spawn_blocking(move || sha256_file(&sp_hash))
-                            .await
-                            .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
-                        let sz = fs::metadata(&stage_path)?.len();
-
-                        on_progress(format!("Copying {label}"), sz, sz);
-                        if let Some(parent) = final_path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let tmp_dest = final_path.with_extension("tmp");
-                        let sp_copy = stage_path.clone();
-                        let td_copy = tmp_dest.clone();
-                        let cancel_copy = cancel.clone();
-                        let copy_res = tokio::task::spawn_blocking(move || {
-                            copy_file_cancelable(&sp_copy, &td_copy, cancel_copy.as_deref())
-                        })
-                        .await
-                        .map_err(|e| ArtelError::Io(io::Error::other(e)))?;
-                        if let Err(err) = copy_res {
-                            let _ = fs::remove_file(&tmp_dest);
-                            let _ = fs::remove_file(&stage_path);
-                            let _ = fs::remove_dir_all(&local_staging);
-                            return Err(err);
-                        }
-                        if final_path.exists() {
-                            let _ = fs::remove_file(&final_path);
-                        }
-                        fs::rename(&tmp_dest, &final_path)?;
-                        let _ = fs::remove_file(&stage_path);
-                        (sz, sha)
-                    };
-
-                    artifacts_exported += 1;
-                    mirrored_artifacts.push(Artifact {
-                        os: art.os.clone(),
-                        arch: art.arch.clone(),
-                        kind: art.kind.clone(),
-                        url: rel_path,
-                        sha256: Some(sha256),
-                        size: size_now,
-                        entry: art.entry.clone(),
+                    next_idx += 1;
+                    jobs.push(MirrorJob {
+                        app_idx,
+                        ver_idx,
+                        art_idx,
+                        idx: next_idx,
+                        app_id: app.id.clone(),
+                        ver_str: ver.version.clone(),
+                        art: art.clone(),
                     });
                 }
-                mirrored_versions.push(VersionEntry {
-                    version: ver.version.clone(),
-                    released_at: ver.released_at.clone(),
-                    notes: ver.notes.clone(),
-                    artifacts: mirrored_artifacts,
-                });
             }
-
             mirrored_apps.push(AppEntry {
                 id: app.id.clone(),
                 name: app.name.clone(),
@@ -1093,7 +1202,260 @@ impl LauncherCore {
             });
         }
 
-        check_cancel(&cancel)?;
+        const MIRROR_CONCURRENCY: usize = 3;
+        let sem = Arc::new(tokio::sync::Semaphore::new(MIRROR_CONCURRENCY));
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64, u64)>();
+        let existing_hashes_arc = Arc::new(existing_hashes);
+        let completed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for job in jobs {
+            let core_clone = LauncherCore {
+                data_dir: self.data_dir.clone(),
+                apps_dir_override: self.apps_dir_override.clone(),
+                http: self.http.clone(),
+            };
+            let sem = sem.clone();
+            let prog_tx = prog_tx.clone();
+            let existing_hashes = existing_hashes_arc.clone();
+            let completed_count = completed_count.clone();
+            let cancel = cancel.clone();
+            let dest_dir = dest_dir.to_path_buf();
+            let local_staging = local_staging.clone();
+
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (
+                        job.app_idx,
+                        job.ver_idx,
+                        job.art_idx,
+                        job.app_id,
+                        job.ver_str,
+                        Err(ArtelError::Cancelled),
+                    );
+                };
+                if let Err(err) = check_cancel(&cancel) {
+                    return (job.app_idx, job.ver_idx, job.art_idx, job.app_id, job.ver_str, Err(err));
+                }
+
+                let filename =
+                    artifact_filename(&job.art.url, &job.app_id, &job.ver_str, &job.art.kind);
+                let rel_path = format!("artifacts/{}/{}/{}", job.app_id, job.ver_str, filename)
+                    .replace('\\', "/");
+                let final_path = dest_dir.join(&rel_path);
+                let stage_path = local_staging.join(format!(
+                    "{}-{}-{}-{}-{}-{}",
+                    job.idx, job.art.os, job.art.arch, job.app_id, job.ver_str, filename
+                ));
+
+                let res: Result<Artifact> = async {
+                    let existing_verified = if final_path.exists() {
+                        let existing_size = fs::metadata(&final_path)?.len();
+                        let size_ok = job.art.size == 0 || existing_size == job.art.size;
+                        if size_ok {
+                            let (sha, was_cached) = if let Some(cached) =
+                                existing_hashes.get(&(rel_path.clone(), existing_size))
+                            {
+                                (cached.clone(), true)
+                            } else {
+                                let _ = prog_tx.send((
+                                    format!(
+                                        "[{}/{}] Hashing {} {}",
+                                        job.idx, total_count, job.app_id, job.ver_str
+                                    ),
+                                    0,
+                                    existing_size,
+                                ));
+                                let fp = final_path.clone();
+                                let h = tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                    .await
+                                    .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                                (h, false)
+                            };
+                            let sha_ok = match &job.art.sha256 {
+                                Some(expected) => sha.eq_ignore_ascii_case(expected),
+                                None => true,
+                            };
+                            if sha_ok {
+                                Some((existing_size, sha))
+                            } else if was_cached {
+                                let fp = final_path.clone();
+                                let actual_sha =
+                                    tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                        .await
+                                        .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                                match &job.art.sha256 {
+                                    Some(expected)
+                                        if actual_sha.eq_ignore_ascii_case(expected) =>
+                                    {
+                                        Some((existing_size, actual_sha))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let (size_now, sha256) = if let Some(ok) = existing_verified {
+                        ok
+                    } else {
+                        let label = format!(
+                            "[{}/{}] {} {}",
+                            job.idx, total_count, job.app_id, job.ver_str
+                        );
+                        let ptx = prog_tx.clone();
+                        let dl_res = core_clone
+                            .download_file_cancellable(
+                                &job.art.url,
+                                &stage_path,
+                                job.art.size,
+                                cancel.as_deref(),
+                                &mut |done, total| {
+                                    let _ = ptx.send((label.clone(), done, total));
+                                },
+                            )
+                            .await;
+                        if let Err(err) = dl_res {
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err);
+                        }
+                        check_cancel(&cancel)?;
+
+                        let sp_hash = stage_path.clone();
+                        let sha = tokio::task::spawn_blocking(move || sha256_file(&sp_hash))
+                            .await
+                            .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                        let sz = fs::metadata(&stage_path)?.len();
+                        if job.art.size > 0 && sz != job.art.size {
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(ArtelError::InvalidRegistry(format!(
+                                "size mismatch for {} {}: expected {}, got {}",
+                                job.app_id, job.ver_str, job.art.size, sz
+                            )));
+                        }
+                        if let Some(expected) = &job.art.sha256 {
+                            if !sha.eq_ignore_ascii_case(expected) {
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(ArtelError::ChecksumMismatch {
+                                    expected: expected.clone(),
+                                    actual: sha,
+                                });
+                            }
+                        }
+
+                        let _ = prog_tx.send((format!("Copying {label}"), sz, sz));
+                        if let Some(parent) = final_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let tmp_dest = PathBuf::from(format!("{}.tmp", final_path.display()));
+                        let sp_copy = stage_path.clone();
+                        let td_copy = tmp_dest.clone();
+                        let cancel_copy = cancel.clone();
+                        let copy_res = tokio::task::spawn_blocking(move || {
+                            copy_file_cancelable(&sp_copy, &td_copy, cancel_copy.as_deref())
+                        })
+                        .await
+                        .map_err(|e| ArtelError::Io(io::Error::other(e)))?;
+                        if let Err(err) = copy_res {
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err);
+                        }
+                        if final_path.exists() {
+                            let bak = PathBuf::from(format!("{}.bak", final_path.display()));
+                            let _ = fs::remove_file(&bak);
+                            if let Err(err) = fs::rename(&final_path, &bak) {
+                                let _ = fs::remove_file(&tmp_dest);
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(err.into());
+                            }
+                            if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                                let _ = fs::rename(&bak, &final_path);
+                                let _ = fs::remove_file(&tmp_dest);
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(err.into());
+                            }
+                            let _ = fs::remove_file(&bak);
+                        } else if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err.into());
+                        }
+                        let _ = fs::remove_file(&stage_path);
+                        (sz, sha)
+                    };
+
+                    let done_n = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = prog_tx.send((
+                        format!("{done_n}/{total_count} done · {} {}", job.app_id, job.ver_str),
+                        done_n as u64,
+                        total_count as u64,
+                    ));
+
+                    Ok(Artifact {
+                        os: job.art.os,
+                        arch: job.art.arch,
+                        kind: job.art.kind,
+                        url: rel_path,
+                        sha256: Some(sha256),
+                        size: size_now,
+                        entry: job.art.entry,
+                    })
+                }
+                .await;
+
+                (job.app_idx, job.ver_idx, job.art_idx, job.app_id, job.ver_str, res)
+            });
+        }
+        drop(prog_tx);
+
+        let mut artifacts_exported = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut placed: Vec<(usize, usize, usize, Artifact)> = Vec::new();
+
+        while !join_set.is_empty() {
+            while let Ok((label, done, total)) = prog_rx.try_recv() {
+                on_progress(label, done, total);
+            }
+            match tokio::time::timeout(Duration::from_millis(150), join_set.join_next()).await {
+                Ok(Some(Ok((app_idx, ver_idx, art_idx, app_id, ver_str, res)))) => match res {
+                    Ok(art) => {
+                        artifacts_exported += 1;
+                        placed.push((app_idx, ver_idx, art_idx, art));
+                    }
+                    Err(ArtelError::Cancelled) => {
+                        join_set.abort_all();
+                        let _ = fs::remove_dir_all(&local_staging);
+                        return Err(ArtelError::Cancelled);
+                    }
+                    Err(err) => {
+                        failed.push(format!("{app_id} {ver_str}: {err}"));
+                    }
+                },
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        while let Ok((label, done, total)) = prog_rx.try_recv() {
+            on_progress(label, done, total);
+        }
+
+        placed.sort_by_key(|(a, v, i, _)| (*a, *v, *i));
+        for (app_idx, ver_idx, _art_idx, art) in placed {
+            mirrored_apps[app_idx].versions[ver_idx].artifacts.push(art);
+        }
+
+        if let Err(err) = check_cancel(&cancel) {
+            let _ = fs::remove_dir_all(&local_staging);
+            return Err(err);
+        }
         let launcher_exported = match self
             .export_launcher_mirror_cancellable(
                 DEFAULT_LAUNCHER_UPDATE_URL,
@@ -1109,25 +1471,32 @@ impl LauncherCore {
                 let _ = fs::remove_dir_all(&local_staging);
                 return Err(ArtelError::Cancelled);
             }
-            Err(_) => false,
+            Err(err) => {
+                failed.push(format!("launcher: {err}"));
+                false
+            }
         };
 
         let _ = fs::remove_dir_all(&local_staging);
 
-        let mirrored_registry = Registry {
-            schema_version: registry.schema_version,
-            generated_at: registry.generated_at.clone(),
-            apps: mirrored_apps,
-        };
-        let tmp_manifest = dest_dir.join("registry.json.tmp");
-        fs::write(&tmp_manifest, serde_json::to_vec_pretty(&mirrored_registry)?)?;
-        fs::rename(tmp_manifest, &manifest_path)?;
+        if artifacts_exported > 0 || failed.is_empty() || !manifest_path.exists() {
+            fs::create_dir_all(dest_dir)?;
+            let mirrored_registry = Registry {
+                schema_version: registry.schema_version,
+                generated_at: registry.generated_at.clone(),
+                apps: mirrored_apps,
+            };
+            let tmp_manifest = dest_dir.join("registry.json.tmp");
+            fs::write(&tmp_manifest, serde_json::to_vec_pretty(&mirrored_registry)?)?;
+            fs::rename(tmp_manifest, &manifest_path)?;
+        }
 
         Ok(MirrorReport {
-            apps_exported: mirrored_registry.apps.len(),
+            apps_exported: registry.apps.len(),
             artifacts_exported,
             launcher_exported,
             manifest_path: manifest_path.to_string_lossy().to_string(),
+            failed,
         })
     }
 
@@ -1170,7 +1539,7 @@ impl LauncherCore {
             .get("version")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+            .filter(|s| is_safe_version(s))
             .map(String::from);
 
         let launcher_dir = dest_dir.join("launcher");
@@ -1197,12 +1566,29 @@ impl LauncherCore {
                 else {
                     continue;
                 };
-                let filename = url_str
-                    .rsplit('/')
+                let raw_name = url_str
+                    .split(['?', '#'])
                     .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(platform_key.as_str())
-                    .to_string();
+                    .unwrap_or("")
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("");
+                let filename = if !raw_name.is_empty()
+                    && raw_name != "."
+                    && !raw_name.contains("..")
+                    && !raw_name.contains(':')
+                    && !raw_name.contains('\0')
+                {
+                    raw_name.to_string()
+                } else {
+                    format!(
+                        "{}.bin",
+                        platform_key
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .collect::<String>()
+                    )
+                };
                 let final_path = target_dir.join(&filename);
                 if !final_path.exists() {
                     let stage_path = local_staging.join(format!("launcher-{filename}"));
@@ -1217,33 +1603,53 @@ impl LauncherCore {
                         },
                     )
                     .await?;
-                    let tmp_dest = final_path.with_extension("tmp");
+                    let tmp_dest = PathBuf::from(format!("{}.tmp", final_path.display()));
                     fs::copy(&stage_path, &tmp_dest)?;
                     if final_path.exists() {
-                        let _ = fs::remove_file(&final_path);
+                        let bak = PathBuf::from(format!("{}.bak", final_path.display()));
+                        let _ = fs::remove_file(&bak);
+                        if let Err(err) = fs::rename(&final_path, &bak) {
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err.into());
+                        }
+                        if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                            let _ = fs::rename(&bak, &final_path);
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err.into());
+                        }
+                        let _ = fs::remove_file(&bak);
+                    } else if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                        let _ = fs::remove_file(&tmp_dest);
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(err.into());
                     }
-                    fs::rename(&tmp_dest, &final_path)?;
                     let _ = fs::remove_file(&stage_path);
+                    downloaded_any = true;
                 }
                 let rel_url = match &version_dir_name {
                     Some(ver) => format!("launcher/{ver}/{filename}"),
                     None => format!("launcher/{filename}"),
                 };
                 entry["url"] = serde_json::Value::String(rel_url);
-                downloaded_any = true;
             }
             for k in dropped_keys {
                 platforms.remove(&k);
             }
         }
 
-        if downloaded_any {
-            let out_path = launcher_dir.join("latest.json");
+        let out_path = launcher_dir.join("latest.json");
+        let has_platforms = json
+            .get("platforms")
+            .and_then(|v| v.as_object())
+            .is_some_and(|p| !p.is_empty());
+        if has_platforms && (downloaded_any || !out_path.exists()) {
             let tmp = launcher_dir.join("latest.json.tmp");
             fs::write(&tmp, serde_json::to_vec_pretty(&json)?)?;
             fs::rename(tmp, out_path)?;
         }
-        Ok(downloaded_any)
+        Ok(downloaded_any || has_platforms)
     }
 
     pub fn is_pid_running(pid: u32) -> bool {
@@ -1251,6 +1657,43 @@ impl LauncherCore {
         let target = Pid::from_u32(pid);
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), false);
         sys.process(target).is_some()
+    }
+
+    pub fn is_installed_app_running(installed: &InstalledApp) -> bool {
+        let Some(pid) = installed.pid else {
+            return false;
+        };
+        let mut sys = System::new();
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        let Some(proc_) = sys.process(target) else {
+            return false;
+        };
+        if let Some(expected_start) = installed.pid_start_time {
+            if proc_.start_time() != expected_start {
+                return false;
+            }
+        }
+        if let Some(expected_exe) = &installed.pid_exe {
+            let actual = proc_.name().to_string_lossy();
+            if !actual.eq_ignore_ascii_case(expected_exe) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn process_identity(pid: u32) -> (Option<u64>, Option<String>) {
+        let mut sys = System::new();
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        match sys.process(target) {
+            Some(p) => (
+                Some(p.start_time()),
+                Some(p.name().to_string_lossy().to_string()),
+            ),
+            None => (None, None),
+        }
     }
 
     /// Side-by-side install: downloads to staging, verifies SHA-256, extracts to
@@ -1295,18 +1738,34 @@ impl LauncherCore {
         fs::create_dir_all(&staging)?;
 
         let archive_path = staging.join(format!("{}-{}.download", app.id, version.version));
-        self.download_file_cancellable(
-            &artifact.url,
-            &archive_path,
-            artifact.size,
-            cancel,
-            &mut on_progress,
-        )
-        .await?;
+        if let Err(err) = self
+            .download_file_cancellable(
+                &artifact.url,
+                &archive_path,
+                artifact.size,
+                cancel,
+                &mut on_progress,
+            )
+            .await
+        {
+            let _ = fs::remove_file(&archive_path);
+            return Err(err);
+        }
 
         if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             let _ = fs::remove_file(&archive_path);
             return Err(ArtelError::Cancelled);
+        }
+
+        if artifact.size > 0 {
+            let actual_size = fs::metadata(&archive_path)?.len();
+            if actual_size != artifact.size {
+                let _ = fs::remove_file(&archive_path);
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "size mismatch for {} {}: expected {}, got {}",
+                    app.id, version.version, artifact.size, actual_size
+                )));
+            }
         }
 
         if let Some(expected) = &artifact.sha256 {
@@ -1321,18 +1780,53 @@ impl LauncherCore {
         }
 
         let target_dir = self.version_dir(&app.id, &version.version);
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)?;
+        let stage_dir = self.apps_dir().join(&app.id).join(format!(
+            ".{}.staging-{}",
+            version.version,
+            std::process::id()
+        ));
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
         }
-        fs::create_dir_all(&target_dir)?;
+        fs::create_dir_all(&stage_dir)?;
 
-        extract_artifact(&archive_path, &target_dir, &artifact.kind, &artifact.entry)?;
+        if let Err(err) = extract_artifact(&archive_path, &stage_dir, &artifact.kind, &artifact.entry) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = fs::remove_file(&archive_path);
+            return Err(err);
+        }
         let _ = fs::remove_file(&archive_path);
 
         let mut state = self.load_state()?;
         if let Some(prev) = state.apps.get(&app.id) {
             let prev_dir = self.version_dir(&app.id, &prev.current_version);
-            copy_preserved_files(&prev_dir, &target_dir, &app.preserve_files)?;
+            if let Err(err) = copy_preserved_files(&prev_dir, &stage_dir, &app.preserve_files) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(err);
+            }
+        }
+
+        // Atomic swap into target_dir with .bak rollback on failure
+        if target_dir.exists() {
+            let bak_dir = self.apps_dir().join(&app.id).join(format!(
+                ".{}.bak-{}",
+                version.version,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&bak_dir);
+            if let Err(err) = fs::rename(&target_dir, &bak_dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(err.into());
+            }
+            if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+                let _ = fs::rename(&bak_dir, &target_dir);
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(err.into());
+            }
+            let _ = fs::remove_dir_all(&bak_dir);
+        } else if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err.into());
         }
 
         let entry = state
@@ -1343,12 +1837,18 @@ impl LauncherCore {
                 current_version: version.version.clone(),
                 installed_versions: Vec::new(),
                 entry: artifact.entry.clone(),
+                version_entries: BTreeMap::new(),
                 launch_args: String::new(),
                 pid: None,
+                pid_start_time: None,
+                pid_exe: None,
             });
 
         entry.current_version = version.version.clone();
         entry.entry = artifact.entry.clone();
+        entry
+            .version_entries
+            .insert(version.version.clone(), artifact.entry.clone());
         if !entry.installed_versions.contains(&version.version) {
             entry.installed_versions.push(version.version.clone());
         }
@@ -1365,12 +1865,17 @@ impl LauncherCore {
             .get_mut(app_id)
             .ok_or_else(|| ArtelError::NotInstalled(app_id.to_string()))?;
 
-        if let Some(pid) = installed.pid {
-            if Self::is_pid_running(pid) {
+        if Self::is_installed_app_running(installed) {
+            if let Some(pid) = installed.pid {
                 return Ok(pid);
             }
         }
 
+        if !is_safe_version(&installed.current_version) || !is_safe_rel_path(&installed.entry) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe state entry/version for '{app_id}'"
+            )));
+        }
         let dir = self.version_dir(app_id, &installed.current_version);
         let exe = dir.join(&installed.entry);
 
@@ -1391,7 +1896,10 @@ impl LauncherCore {
 
         let child = cmd.spawn()?;
         let pid = child.id();
+        let (start_time, exe_name) = Self::process_identity(pid);
         installed.pid = Some(pid);
+        installed.pid_start_time = start_time;
+        installed.pid_exe = exe_name;
         self.save_state(&state)?;
         Ok(pid)
     }
@@ -1407,6 +1915,14 @@ impl LauncherCore {
         let Some(pid) = installed.pid else {
             return Ok(false);
         };
+
+        if !Self::is_installed_app_running(installed) {
+            installed.pid = None;
+            installed.pid_start_time = None;
+            installed.pid_exe = None;
+            self.save_state(&state)?;
+            return Ok(false);
+        }
 
         let mut sys = System::new();
         let target = Pid::from_u32(pid);
@@ -1436,8 +1952,10 @@ impl LauncherCore {
 
             let deadline = std::time::Instant::now() + timeout;
             while std::time::Instant::now() < deadline {
-                if !Self::is_pid_running(pid) {
+                if !Self::is_installed_app_running(installed) {
                     installed.pid = None;
+                    installed.pid_start_time = None;
+                    installed.pid_exe = None;
                     self.save_state(&state)?;
                     return Ok(true);
                 }
@@ -1452,13 +1970,15 @@ impl LauncherCore {
                     .creation_flags(0x08000000)
                     .status();
             }
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), false);
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
             if let Some(still_alive) = sys.process(target) {
                 let _ = still_alive.kill();
             }
         }
 
         installed.pid = None;
+        installed.pid_start_time = None;
+        installed.pid_exe = None;
         self.save_state(&state)?;
         Ok(true)
     }
@@ -1473,10 +1993,15 @@ impl LauncherCore {
         app_name: Option<&str>,
         remove_user_data: bool,
     ) -> Result<()> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
         let mut state = self.load_state()?;
         if let Some(installed) = state.apps.get(app_id) {
-            if let Some(pid) = installed.pid {
-                if Self::is_pid_running(pid) {
+            if Self::is_installed_app_running(installed) {
+                if let Some(pid) = installed.pid {
                     return Err(ArtelError::AppRunning(app_id.to_string(), pid));
                 }
             }
@@ -1515,13 +2040,23 @@ impl LauncherCore {
     }
 
     pub fn switch_app_version(&self, app_id: &str, version: &str) -> Result<InstalledApp> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
+        if !is_safe_version(version) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe version '{version}'"
+            )));
+        }
         let mut state = self.load_state()?;
         let installed = state
             .apps
             .get_mut(app_id)
             .ok_or_else(|| ArtelError::NotInstalled(app_id.to_string()))?;
-        if let Some(pid) = installed.pid {
-            if Self::is_pid_running(pid) {
+        if Self::is_installed_app_running(installed) {
+            if let Some(pid) = installed.pid {
                 return Err(ArtelError::AppRunning(app_id.to_string(), pid));
             }
         }
@@ -1534,12 +2069,25 @@ impl LauncherCore {
             ));
         }
         installed.current_version = version.to_string();
+        if let Some(ver_entry) = installed.version_entries.get(version) {
+            installed.entry = ver_entry.clone();
+        }
         let out = installed.clone();
         self.save_state(&state)?;
         Ok(out)
     }
 
     pub fn remove_app_version(&self, app_id: &str, version: &str) -> Result<InstalledApp> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
+        if !is_safe_version(version) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe version '{version}'"
+            )));
+        }
         let mut state = self.load_state()?;
         let installed = state
             .apps
@@ -1549,6 +2097,12 @@ impl LauncherCore {
             return Err(ArtelError::InvalidRegistry(format!(
                 "Cannot remove active version {version}; switch version or uninstall app"
             )));
+        }
+        if !installed.installed_versions.iter().any(|v| v == version) {
+            return Err(ArtelError::VersionNotFound(
+                app_id.to_string(),
+                version.to_string(),
+            ));
         }
         let dir = self.version_dir(app_id, version);
         if dir.exists() {
@@ -1570,6 +2124,7 @@ impl LauncherCore {
             }
         }
         installed.installed_versions.retain(|v| v != version);
+        installed.version_entries.remove(version);
         let out = installed.clone();
         self.save_state(&state)?;
         Ok(out)
@@ -1639,6 +2194,51 @@ impl LauncherCore {
     }
 
     async fn download_file_cancellable<F>(
+        &self,
+        url: &str,
+        dest: &Path,
+        fallback_total: u64,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self
+                .download_file_once_cancellable(url, dest, fallback_total, cancel, on_progress)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(ArtelError::Cancelled) => return Err(ArtelError::Cancelled),
+                Err(err @ ArtelError::Http(_)) | Err(err @ ArtelError::Io(_))
+                    if is_http_url(url) && attempt < MAX_ATTEMPTS =>
+                {
+                    let _ = fs::remove_file(dest);
+                    last_err = Some(err);
+                    let delay_ms = 1000u64 << (attempt - 1);
+                    let mut waited = 0u64;
+                    while waited < delay_ms {
+                        let step = (delay_ms - waited).min(100);
+                        tokio::time::sleep(Duration::from_millis(step)).await;
+                        waited += step;
+                        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            return Err(ArtelError::Cancelled);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ArtelError::Io(io::Error::other("download failed"))))
+    }
+
+    async fn download_file_once_cancellable<F>(
         &self,
         url: &str,
         dest: &Path,
@@ -1738,15 +2338,104 @@ fn extract_artifact(archive: &Path, dest: &Path, kind: &ArtifactType, entry: &st
         ArtifactType::Zip => {
             let file = File::open(archive)?;
             let mut zip = zip::ZipArchive::new(file)?;
-            zip.extract(dest)?;
+            if zip.len() > MAX_EXTRACT_ENTRIES {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "zip exceeds {MAX_EXTRACT_ENTRIES} entries"
+                )));
+            }
+            let mut total_written = 0u64;
+            for i in 0..zip.len() {
+                let mut zf = zip.by_index(i)?;
+                let Some(rel) = zf.enclosed_name().map(PathBuf::from) else {
+                    return Err(ArtelError::InvalidRegistry(
+                        "zip contains unsafe path entry".to_string(),
+                    ));
+                };
+                if let Some(mode) = zf.unix_mode() {
+                    if (mode & 0o170000) == 0o120000 {
+                        return Err(ArtelError::InvalidRegistry(
+                            "zip contains forbidden symlink entry".to_string(),
+                        ));
+                    }
+                }
+                let out_path = dest.join(rel);
+                if zf.is_dir() {
+                    fs::create_dir_all(&out_path)?;
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let remaining = MAX_EXTRACT_BYTES.saturating_sub(total_written);
+                    let mut out_file = File::create(&out_path)?;
+                    let copied = {
+                        use std::io::Read;
+                        io::copy(&mut (&mut zf).take(remaining.saturating_add(1)), &mut out_file)?
+                    };
+                    total_written = total_written.saturating_add(copied);
+                    if total_written > MAX_EXTRACT_BYTES {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(ArtelError::InvalidRegistry(
+                            "zip exceeds max uncompressed size".to_string(),
+                        ));
+                    }
+                    #[cfg(unix)]
+                    if let Some(mode) = zf.unix_mode() {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+                    }
+                }
+            }
         }
         ArtifactType::TarGz => {
             let file = File::open(archive)?;
             let gz = flate2::read::GzDecoder::new(file);
             let mut tar = tar::Archive::new(gz);
-            tar.unpack(dest)?;
+            let mut count = 0usize;
+            let mut total_written = 0u64;
+            for item in tar.entries()? {
+                count += 1;
+                if count > MAX_EXTRACT_ENTRIES {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "tar exceeds {MAX_EXTRACT_ENTRIES} entries"
+                    )));
+                }
+                let mut e = item?;
+                let et = e.header().entry_type();
+                if et.is_symlink() || et.is_hard_link() || et.is_block_special() || et.is_character_special() || et.is_fifo() {
+                    return Err(ArtelError::InvalidRegistry(
+                        "tar contains forbidden link/special entry".to_string(),
+                    ));
+                }
+                total_written = total_written.saturating_add(e.header().size()?);
+                if total_written > MAX_EXTRACT_BYTES {
+                    return Err(ArtelError::InvalidRegistry(
+                        "tar exceeds max uncompressed size".to_string(),
+                    ));
+                }
+                let path = e.path()?;
+                if path.is_absolute()
+                    || path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(ArtelError::InvalidRegistry(
+                        "tar contains unsafe path entry".to_string(),
+                    ));
+                }
+                e.unpack_in(dest)?;
+            }
         }
         ArtifactType::Binary | ArtifactType::Jar => {
+            if !is_safe_rel_path(entry) {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "unsafe entry '{entry}'"
+                )));
+            }
             let target = dest.join(entry);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
@@ -1762,14 +2451,21 @@ fn copy_preserved_files(from: &Path, to: &Path, files: &[String]) -> Result<()> 
         return Ok(());
     }
     for rel in files {
-        let src = from.join(rel);
-        let dst = to.join(rel);
-        if src.exists() {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(src, dst)?;
+        if !is_safe_rel_path(rel) {
+            continue;
         }
+        let src = from.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let dst = to.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
     }
     Ok(())
 }
@@ -1793,8 +2489,14 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 fn artifact_filename(url: &str, app_id: &str, version: &str, kind: &ArtifactType) -> String {
-    if let Some(name) = url.rsplit(['/', '\\']).next() {
-        if !name.is_empty() && name.contains('.') {
+    let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(name) = clean_url.rsplit(['/', '\\']).next() {
+        if !name.is_empty()
+            && name.contains('.')
+            && !name.contains("..")
+            && !name.contains(':')
+            && !name.contains('\0')
+        {
             return name.to_string();
         }
     }

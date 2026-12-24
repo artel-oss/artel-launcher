@@ -31,6 +31,27 @@ struct LauncherUpdateInfo {
     endpoint: String,
 }
 
+fn percent_decode_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn resolve_local_mirror_dir(registry_source: &str) -> Option<PathBuf> {
     let trimmed = registry_source.trim();
     if trimmed.is_empty()
@@ -39,8 +60,14 @@ fn resolve_local_mirror_dir(registry_source: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let clean = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
-    let raw_path = PathBuf::from(clean);
+    let raw_path = if trimmed.starts_with("file://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .unwrap_or_else(|| PathBuf::from(trimmed.strip_prefix("file:///").unwrap_or(trimmed)))
+    } else {
+        PathBuf::from(trimmed)
+    };
     if raw_path.is_dir() {
         Some(raw_path)
     } else {
@@ -134,13 +161,18 @@ fn start_local_mirror_server(mirror_dir: PathBuf) -> Result<LocalMirrorServer, S
                         {
                             for entry in platforms.values_mut() {
                                 if let Some(u) = entry.get("url").and_then(|v| v.as_str()) {
-                                    if u.starts_with("launcher/") {
+                                    let safe = u
+                                        .split('/')
+                                        .all(|seg| !seg.is_empty() && seg != "..")
+                                        && !u.contains('\\')
+                                        && !u.contains(':');
+                                    if u.starts_with("launcher/") && safe {
                                         entry["url"] = serde_json::Value::String(format!(
                                             "{base_url_thread}/{u}"
                                         ));
                                     } else if !u.starts_with("http://")
                                         && !u.starts_with("https://")
-                                        && !u.contains("..")
+                                        && safe
                                     {
                                         entry["url"] = serde_json::Value::String(format!(
                                             "{base_url_thread}/launcher/{u}"
@@ -157,20 +189,39 @@ fn start_local_mirror_server(mirror_dir: PathBuf) -> Result<LocalMirrorServer, S
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&body);
                     } else if let Some(rel) = path_only.strip_prefix("/launcher/") {
-                        let segments: Vec<&str> = rel.split('/').collect();
-                        let valid_rel = (segments.len() == 1 || segments.len() == 2)
-                            && segments.iter().all(|s| {
-                                !s.is_empty() && !s.contains("..") && !s.contains('\\')
+                        let decoded_segments: Vec<String> = rel
+                            .split('/')
+                            .map(percent_decode_segment)
+                            .collect();
+                        let valid_rel = (decoded_segments.len() == 1 || decoded_segments.len() == 2)
+                            && decoded_segments.iter().all(|s| {
+                                !s.is_empty()
+                                    && s != ".."
+                                    && !s.contains('/')
+                                    && !s.contains('\\')
+                                    && !s.contains(':')
+                                    && !s.contains('\0')
                             });
                         if !valid_rel {
                             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
                         }
                         let mut target = launcher_dir.clone();
-                        for seg in segments {
+                        for seg in decoded_segments {
                             target.push(seg);
                         }
-                        let Ok(mut file) = std::fs::File::open(&target) else {
+                        let (Ok(canon_root), Ok(canon_target)) = (
+                            std::fs::canonicalize(&launcher_dir),
+                            std::fs::canonicalize(&target),
+                        ) else {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        };
+                        if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+                            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
+                        let Ok(mut file) = std::fs::File::open(&canon_target) else {
                             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
                         };
@@ -315,8 +366,28 @@ const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.e
 
 struct AppState {
     core: LauncherCore,
+    mirror_running: Arc<AtomicBool>,
     mirror_cancel: Arc<AtomicBool>,
     install_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+}
+
+struct ResetBoolGuard(Arc<AtomicBool>);
+impl Drop for ResetBoolGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct InstallCancelGuard {
+    map: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    app_id: String,
+}
+impl Drop for InstallCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.app_id);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -352,7 +423,9 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
     let running_ids = state
         .apps
         .iter()
-        .filter_map(|(id, app)| app.pid.filter(|pid| LauncherCore::is_pid_running(*pid)).map(|_| id.clone()))
+        .filter_map(|(id, app)| {
+            LauncherCore::is_installed_app_running(app).then(|| id.clone())
+        })
         .collect();
 
     Ok(DashboardPayload {
@@ -447,6 +520,14 @@ async fn export_mirror(
         config.mirror_dir = trimmed.to_string();
         let _ = app_state.core.save_config(&config);
     }
+    if app_state
+        .mirror_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Mirror export is already running".to_string());
+    }
+    let _mirror_guard = ResetBoolGuard(app_state.mirror_running.clone());
     app_state.mirror_cancel.store(false, Ordering::Relaxed);
     let cancel = app_state.mirror_cancel.clone();
     let (registry, _) = app_state
@@ -517,12 +598,30 @@ async fn install_app(
     app: AppEntry,
     version: String,
 ) -> Result<InstalledApp, String> {
+    let cfg = app_state.core.load_config().unwrap_or_default();
+    let mirror_dir = resolve_local_mirror_dir(&cfg.registry_source);
+    artel_core::validate_app_entry_with_mirror(&app, mirror_dir.as_deref())
+        .map_err(|e| e.to_string())?;
+    if !artel_core::is_safe_version(&version) {
+        return Err(format!("unsafe version '{version}'"));
+    }
     let app_id = app.id.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = app_state.install_cancels.lock() {
+    {
+        let mut map = app_state
+            .install_cancels
+            .lock()
+            .map_err(|_| "Install lock poisoned".to_string())?;
+        if map.contains_key(&app_id) {
+            return Err(format!("Install or update for '{app_id}' is already running"));
+        }
         map.insert(app_id.clone(), cancel.clone());
     }
-    let res = app_state
+    let _install_guard = InstallCancelGuard {
+        map: app_state.install_cancels.clone(),
+        app_id: app_id.clone(),
+    };
+    app_state
         .core
         .install_version_cancellable(&app, &version, Some(cancel.as_ref()), move |downloaded, total| {
             let _ = handle.emit(
@@ -535,35 +634,37 @@ async fn install_app(
             );
         })
         .await
-        .map_err(|e| e.to_string());
-    if let Ok(mut map) = app_state.install_cancels.lock() {
-        map.remove(&app.id);
-    }
-    res
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let trimmed = url.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("URL contains control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("Only http/https URLs are allowed".to_string());
     }
+    let safe_url = parsed.as_str();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        Command::new("cmd")
-            .args(["/C", "start", "", &url])
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", safe_url])
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
     Command::new("open")
-        .arg(&url)
+        .arg(safe_url)
         .spawn()
         .map_err(|e| e.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
     Command::new("xdg-open")
-        .arg(&url)
+        .arg(safe_url)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -576,28 +677,43 @@ fn launch_app(
     default_args: Vec<String>,
     health_url: Option<String>,
 ) -> Result<u32, String> {
+    if !artel_core::is_safe_id(&app_id) {
+        return Err(format!("unsafe app id '{app_id}'"));
+    }
     let pid = app_state
         .core
         .launch_app(&app_id, &default_args)
         .map_err(|e| e.to_string())?;
 
-    if let Some(url) = health_url {
-        std::thread::spawn(move || {
-            let addr = url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            for _ in 0..40 {
-                if std::net::TcpStream::connect(&addr).is_ok() {
-                    let _ = open_url(url);
-                    return;
+    // VodianoyBase opens its own browser page on startup; skip launcher auto-open to avoid duplicate tabs.
+    // Only probe http/https loopback URLs to prevent arbitrary host/port probing via IPC.
+    if let Some(url) = health_url.filter(|_| app_id != "vodianoy-base") {
+        if let Ok(parsed) = url::Url::parse(url.trim()) {
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+            );
+            if (parsed.scheme() == "http" || parsed.scheme() == "https") && is_loopback {
+                if let Some(port) = parsed.port_or_known_default() {
+                    let host = parsed.host_str().unwrap_or("127.0.0.1");
+                    let addr = if host.contains(':') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    let safe_url = parsed.as_str().to_string();
+                    std::thread::spawn(move || {
+                        for _ in 0..40 {
+                            if std::net::TcpStream::connect(&addr).is_ok() {
+                                let _ = open_url(safe_url);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(400));
+                        }
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(400));
             }
-        });
+        }
     }
 
     Ok(pid)
@@ -676,11 +792,18 @@ fn clear_staging_cache(app_state: State<'_, AppState>) -> Result<u64, String> {
 
 #[tauri::command]
 fn open_app_dir(app_state: State<'_, AppState>, app_id: String) -> Result<(), String> {
+    if !artel_core::is_safe_id(&app_id) {
+        return Err(format!("unsafe app id '{app_id}'"));
+    }
     let state = app_state.core.load_state().map_err(|e| e.to_string())?;
     let target = if let Some(inst) = state.apps.get(&app_id) {
-        let ver_dir = app_state.core.version_dir(&app_id, &inst.current_version);
-        if ver_dir.exists() {
-            ver_dir
+        if artel_core::is_safe_version(&inst.current_version) {
+            let ver_dir = app_state.core.version_dir(&app_id, &inst.current_version);
+            if ver_dir.exists() {
+                ver_dir
+            } else {
+                app_state.core.apps_dir().join(&app_id)
+            }
         } else {
             app_state.core.apps_dir().join(&app_id)
         }
@@ -690,42 +813,67 @@ fn open_app_dir(app_state: State<'_, AppState>, app_id: String) -> Result<(), St
     if !target.exists() {
         return Err(format!("App folder does not exist: {}", target.display()));
     }
-    open_path(target.to_string_lossy().to_string())
+    open_dir_checked(&target)
 }
 
 #[tauri::command]
 fn open_logs_dir(app_state: State<'_, AppState>) -> Result<(), String> {
     let dir = app_state.core.logs_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    open_path(dir.to_string_lossy().to_string())
+    open_dir_checked(&dir)
 }
 
-#[tauri::command]
-fn open_path(path: String) -> Result<(), String> {
-    let target = PathBuf::from(path.trim());
-    if !target.exists() {
-        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+fn open_dir_checked(target: &Path) -> Result<(), String> {
+    if !target.is_dir() {
+        return Err(format!("Directory does not exist: {}", target.display()));
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         Command::new("explorer")
-            .arg(&target)
+            .arg(target)
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
     Command::new("open")
-        .arg(&target)
+        .arg(target)
         .spawn()
         .map_err(|e| e.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
     Command::new("xdg-open")
-        .arg(&target)
+        .arg(target)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+fn open_path(app_state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Path is required".to_string());
+    }
+    let raw = PathBuf::from(trimmed);
+    let data_dir = app_state.core.data_dir.clone();
+    let apps_dir = app_state.core.apps_dir();
+    if raw == data_dir || raw == apps_dir {
+        let _ = std::fs::create_dir_all(&raw);
+    }
+    let canon_target = std::fs::canonicalize(&raw).map_err(|e| e.to_string())?;
+    let allowed_roots = [
+        std::fs::canonicalize(data_dir).ok(),
+        std::fs::canonicalize(apps_dir).ok(),
+    ];
+    let allowed = allowed_roots
+        .iter()
+        .flatten()
+        .any(|root| canon_target.starts_with(root));
+    if !allowed {
+        return Err("Access denied: path is outside Artel directories".to_string());
+    }
+    open_dir_checked(&canon_target)
 }
 
 #[tauri::command]
@@ -749,6 +897,7 @@ pub fn run() {
     artel_core::migrate_legacy_data_dir();
     let state = AppState {
         core: LauncherCore::new_with_apps_dir(default_data_dir(), default_apps_dir()),
+        mirror_running: Arc::new(AtomicBool::new(false)),
         mirror_cancel: Arc::new(AtomicBool::new(false)),
         install_cancels: Arc::new(Mutex::new(BTreeMap::new())),
     };
@@ -943,6 +1092,12 @@ mod tests {
         let mut bad_resp = String::new();
         bad.read_to_string(&mut bad_resp).unwrap();
         assert!(bad_resp.contains("400 Bad Request"));
+
+        let mut ads = std::net::TcpStream::connect(addr).unwrap();
+        ads.write_all(b"GET /launcher/0.4.3/setup.exe:stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut ads_resp = String::new();
+        ads.read_to_string(&mut ads_resp).unwrap();
+        assert!(ads_resp.contains("400 Bad Request") || ads_resp.contains("404 Not Found"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

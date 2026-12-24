@@ -47,3 +47,34 @@ fn merges_legacy_state_and_apps_even_when_new_dir_exists() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn merges_partial_app_dir_and_quarantines_corrupt_state() {
+    let root = std::env::temp_dir().join(format!("artel-resilience-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let legacy = root.join("ArtelLauncher");
+    let new_data = root.join("Artel").join("Launcher");
+    let new_apps = root.join("Artel").join("Apps");
+
+    fs::create_dir_all(new_apps.join("vodianoy-base").join("1.10.4")).unwrap();
+    fs::write(new_apps.join("vodianoy-base").join("1.10.4").join("old.exe"), b"OLD").unwrap();
+    fs::create_dir_all(legacy.join("apps").join("vodianoy-base").join("1.10.5")).unwrap();
+    fs::write(legacy.join("apps").join("vodianoy-base").join("1.10.5").join("new.exe"), b"NEW").unwrap();
+
+    migrate_dirs(&legacy, &new_data, &new_apps);
+    assert!(new_apps.join("vodianoy-base").join("1.10.4").join("old.exe").exists());
+    assert!(new_apps.join("vodianoy-base").join("1.10.5").join("new.exe").exists());
+
+    fs::write(new_data.join("state.json"), b"{corrupt json").unwrap();
+    let core = artel_core::LauncherCore::new_with_apps_dir(new_data.clone(), new_apps.clone());
+    let st = core.load_state().unwrap();
+    assert!(st.apps.is_empty());
+    assert!(!new_data.join("state.json").exists());
+    let quarantined = fs::read_dir(&new_data)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("state.json.corrupt-"));
+    assert!(quarantined);
+
+    let _ = fs::remove_dir_all(&root);
+}
