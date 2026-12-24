@@ -118,6 +118,9 @@ pub enum ArtifactType {
 
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/artel-oss/.github/main/registry/registry.json";
+/// Fallback feed on github.com/releases for corporate networks that block raw.githubusercontent.com.
+pub const FALLBACK_REGISTRY_URL: &str =
+    "https://github.com/artel-oss/.github/releases/download/registry-latest/registry.json";
 /// Pinned Ed25519 minisign public key for `registry.json.sig`.
 pub const DEFAULT_REGISTRY_PUBKEY: Option<&str> = Some(
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE0MzRFQTM5M0M1MUUyNDcKUldSSDRsRThPZW8wRlBscWwrQzd4S1ZZUWRESHlHNkVjSVJzWllkSmlOeHRUTFBVekxralVkVUoK",
@@ -587,10 +590,22 @@ impl LauncherCore {
     pub async fn load_registry_with_meta(&self, source: &str) -> Result<(Registry, String, bool)> {
         let trimmed = source.trim();
         if is_http_url(trimmed) {
-            match self
+            let mut primary = self
                 .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, false)
-                .await
+                .await;
+            if primary.is_err()
+                && !matches!(primary, Err(ArtelError::InvalidSignature(_)))
+                && trimmed == DEFAULT_REGISTRY_URL
             {
+                primary = self
+                    .fetch_registry_bytes_verified(
+                        FALLBACK_REGISTRY_URL,
+                        DEFAULT_REGISTRY_PUBKEY,
+                        false,
+                    )
+                    .await;
+            }
+            match primary {
                 Ok((reg, raw_bytes, sig_opt)) => {
                     let verified = sig_opt.is_some();
                     let _ = fs::create_dir_all(&self.data_dir);
