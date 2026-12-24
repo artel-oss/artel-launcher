@@ -963,7 +963,10 @@ function openDetails(app, inst, activeTab = "overview") {
               <div class="kv-row">
                 <span class="kv-key">Choose version</span>
                 <select id="verSelect">
-                  ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`).join("")}
+                  ${app.versions
+                    .filter((v) => (v.artifacts || []).length > 0)
+                    .map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`)
+                    .join("")}
                 </select>
               </div>
               ${app.health_url ? `<div class="kv-row"><span class="kv-key">Web UI</span><span class="kv-val">${escapeHtml(app.health_url)}</span></div>` : ""}

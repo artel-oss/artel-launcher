@@ -756,13 +756,17 @@ impl LauncherCore {
 
         for app in &registry.apps {
             let mut mirrored_versions = Vec::new();
-            let iter = if latest_only {
-                app.versions.iter().take(1)
-            } else {
-                app.versions.iter().take(app.versions.len())
-            };
-
-            for ver in iter {
+            for (ver_idx, ver) in app.versions.iter().enumerate() {
+                if latest_only && ver_idx > 0 {
+                    // Preserve release notes metadata for offline history without downloading old archives.
+                    mirrored_versions.push(VersionEntry {
+                        version: ver.version.clone(),
+                        released_at: ver.released_at.clone(),
+                        notes: ver.notes.clone(),
+                        artifacts: Vec::new(),
+                    });
+                    continue;
+                }
                 let mut mirrored_artifacts = Vec::new();
                 for art in &ver.artifacts {
                     check_cancel(&cancel)?;
