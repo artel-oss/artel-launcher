@@ -334,8 +334,28 @@ const EMBEDDED_FALLBACK_REGISTRY: &str = include_str!("../../registry/registry.e
 
 struct AppState {
     core: LauncherCore,
+    mirror_running: Arc<AtomicBool>,
     mirror_cancel: Arc<AtomicBool>,
     install_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+}
+
+struct ResetBoolGuard(Arc<AtomicBool>);
+impl Drop for ResetBoolGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct InstallCancelGuard {
+    map: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    app_id: String,
+}
+impl Drop for InstallCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.app_id);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -371,7 +391,9 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
     let running_ids = state
         .apps
         .iter()
-        .filter_map(|(id, app)| app.pid.filter(|pid| LauncherCore::is_pid_running(*pid)).map(|_| id.clone()))
+        .filter_map(|(id, app)| {
+            LauncherCore::is_installed_app_running(app).then(|| id.clone())
+        })
         .collect();
 
     Ok(DashboardPayload {
@@ -466,6 +488,14 @@ async fn export_mirror(
         config.mirror_dir = trimmed.to_string();
         let _ = app_state.core.save_config(&config);
     }
+    if app_state
+        .mirror_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Mirror export is already running".to_string());
+    }
+    let _mirror_guard = ResetBoolGuard(app_state.mirror_running.clone());
     app_state.mirror_cancel.store(false, Ordering::Relaxed);
     let cancel = app_state.mirror_cancel.clone();
     let (registry, _) = app_state
@@ -542,10 +572,21 @@ async fn install_app(
     }
     let app_id = app.id.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = app_state.install_cancels.lock() {
+    {
+        let mut map = app_state
+            .install_cancels
+            .lock()
+            .map_err(|_| "Install lock poisoned".to_string())?;
+        if map.contains_key(&app_id) {
+            return Err(format!("Install or update for '{app_id}' is already running"));
+        }
         map.insert(app_id.clone(), cancel.clone());
     }
-    let res = app_state
+    let _install_guard = InstallCancelGuard {
+        map: app_state.install_cancels.clone(),
+        app_id: app_id.clone(),
+    };
+    app_state
         .core
         .install_version_cancellable(&app, &version, Some(cancel.as_ref()), move |downloaded, total| {
             let _ = handle.emit(
@@ -558,11 +599,7 @@ async fn install_app(
             );
         })
         .await
-        .map_err(|e| e.to_string());
-    if let Ok(mut map) = app_state.install_cancels.lock() {
-        map.remove(&app.id);
-    }
-    res
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -809,6 +846,7 @@ pub fn run() {
     artel_core::migrate_legacy_data_dir();
     let state = AppState {
         core: LauncherCore::new_with_apps_dir(default_data_dir(), default_apps_dir()),
+        mirror_running: Arc::new(AtomicBool::new(false)),
         mirror_cancel: Arc::new(AtomicBool::new(false)),
         install_cancels: Arc::new(Mutex::new(BTreeMap::new())),
     };
