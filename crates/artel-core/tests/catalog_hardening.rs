@@ -100,3 +100,28 @@ fn validates_version_urls_sha256_and_reserved_data_dirs() {
     assert!(app_user_data_dirs("apps", "Artel Apps").is_empty());
     assert!(app_user_data_dirs("artel", "Artel").is_empty());
 }
+
+#[test]
+fn rejects_ads_bad_artifact_url_and_remove_version_traversal() {
+    assert!(!artel_core::is_safe_rel_path("app.exe:stream"));
+    assert!(!artel_core::is_safe_rel_path("C:relative.exe"));
+
+    let mut http_art = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    http_art.versions[0].artifacts[0].url = "http://evil.example.com/app.zip".to_string();
+    assert!(validate_app_entry(&http_art).is_err());
+
+    let mut unc_art = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    unc_art.versions[0].artifacts[0].url = r"\\evil\share\app.zip".to_string();
+    assert!(validate_app_entry(&unc_art).is_err());
+
+    let mut rel_art = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    rel_art.versions[0].artifacts[0].url = "artifacts/ok-app/1.0.0/app.zip".to_string();
+    assert!(validate_app_entry(&rel_art).is_ok());
+
+    let root = std::env::temp_dir().join(format!("artel-rm-trav-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let core = LauncherCore::new(root.clone());
+    assert!(core.remove_app_version("ok-app", "../../secret").is_err());
+    assert!(core.remove_app_version("../evil", "1.0.0").is_err());
+    let _ = fs::remove_dir_all(&root);
+}
