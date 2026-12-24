@@ -306,6 +306,8 @@ pub struct MirrorReport {
     pub artifacts_exported: usize,
     pub launcher_exported: bool,
     pub manifest_path: String,
+    #[serde(default)]
+    pub failed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1065,72 +1067,147 @@ impl LauncherCore {
             }
         }
 
-        let mut mirrored_apps = Vec::new();
-        let mut artifacts_exported = 0usize;
+        let mut mirrored_apps: Vec<AppEntry> = Vec::with_capacity(registry.apps.len());
+        struct MirrorJob {
+            app_idx: usize,
+            ver_idx: usize,
+            art_idx: usize,
+            idx: usize,
+            app_id: String,
+            ver_str: String,
+            art: Artifact,
+        }
+        let mut jobs: Vec<MirrorJob> = Vec::new();
+        let mut next_idx = 0usize;
 
-        for app in &registry.apps {
-            let mut mirrored_versions = Vec::new();
+        for (app_idx, app) in registry.apps.iter().enumerate() {
+            let mut mirrored_versions = Vec::with_capacity(app.versions.len());
             for (ver_idx, ver) in app.versions.iter().enumerate() {
+                mirrored_versions.push(VersionEntry {
+                    version: ver.version.clone(),
+                    released_at: ver.released_at.clone(),
+                    notes: ver.notes.clone(),
+                    artifacts: Vec::new(),
+                });
                 if latest_only && ver_idx > 0 {
-                    // Preserve release notes metadata for offline history without downloading old archives.
-                    mirrored_versions.push(VersionEntry {
-                        version: ver.version.clone(),
-                        released_at: ver.released_at.clone(),
-                        notes: ver.notes.clone(),
-                        artifacts: Vec::new(),
-                    });
                     continue;
                 }
-                let mut mirrored_artifacts = Vec::new();
-                for art in &ver.artifacts {
-                    check_cancel(&cancel)?;
+                for (art_idx, art) in ver.artifacts.iter().enumerate() {
                     if current_os_only
                         && !(art.os == current_os() && art.arch == current_arch())
                         && !(art.os == "any" && art.arch == "any")
                     {
                         continue;
                     }
-                    let idx = artifacts_exported + 1;
-                    let filename = artifact_filename(&art.url, &app.id, &ver.version, &art.kind);
-                    let rel_path = format!("artifacts/{}/{}/{}", app.id, ver.version, filename)
-                        .replace('\\', "/");
-                    let final_path = dest_dir.join(&rel_path);
-                    let stage_path =
-                        local_staging.join(format!("{}-{}-{}", app.id, ver.version, filename));
+                    next_idx += 1;
+                    jobs.push(MirrorJob {
+                        app_idx,
+                        ver_idx,
+                        art_idx,
+                        idx: next_idx,
+                        app_id: app.id.clone(),
+                        ver_str: ver.version.clone(),
+                        art: art.clone(),
+                    });
+                }
+            }
+            mirrored_apps.push(AppEntry {
+                id: app.id.clone(),
+                name: app.name.clone(),
+                tagline: app.tagline.clone(),
+                repo: app.repo.clone(),
+                runtime: app.runtime.clone(),
+                preserve_files: app.preserve_files.clone(),
+                default_args: app.default_args.clone(),
+                health_url: app.health_url.clone(),
+                icon: app.icon.clone(),
+                versions: mirrored_versions,
+            });
+        }
 
+        const MIRROR_CONCURRENCY: usize = 3;
+        let sem = Arc::new(tokio::sync::Semaphore::new(MIRROR_CONCURRENCY));
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64, u64)>();
+        let existing_hashes_arc = Arc::new(existing_hashes);
+        let completed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for job in jobs {
+            let core_clone = LauncherCore {
+                data_dir: self.data_dir.clone(),
+                apps_dir_override: self.apps_dir_override.clone(),
+                http: self.http.clone(),
+            };
+            let sem = sem.clone();
+            let prog_tx = prog_tx.clone();
+            let existing_hashes = existing_hashes_arc.clone();
+            let completed_count = completed_count.clone();
+            let cancel = cancel.clone();
+            let dest_dir = dest_dir.to_path_buf();
+            let local_staging = local_staging.clone();
+
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (
+                        job.app_idx,
+                        job.ver_idx,
+                        job.art_idx,
+                        job.app_id,
+                        job.ver_str,
+                        Err(ArtelError::Cancelled),
+                    );
+                };
+                if let Err(err) = check_cancel(&cancel) {
+                    return (job.app_idx, job.ver_idx, job.art_idx, job.app_id, job.ver_str, Err(err));
+                }
+
+                let filename =
+                    artifact_filename(&job.art.url, &job.app_id, &job.ver_str, &job.art.kind);
+                let rel_path = format!("artifacts/{}/{}/{}", job.app_id, job.ver_str, filename)
+                    .replace('\\', "/");
+                let final_path = dest_dir.join(&rel_path);
+                let stage_path = local_staging
+                    .join(format!("{}-{}-{}", job.app_id, job.ver_str, filename));
+
+                let res: Result<Artifact> = async {
                     let existing_verified = if final_path.exists() {
                         let existing_size = fs::metadata(&final_path)?.len();
-                        let size_ok = art.size == 0 || existing_size == art.size;
+                        let size_ok = job.art.size == 0 || existing_size == job.art.size;
                         if size_ok {
                             let sha = if let Some(cached) =
                                 existing_hashes.get(&(rel_path.clone(), existing_size))
                             {
                                 cached.clone()
                             } else {
-                                on_progress(
-                                    format!("[{idx}/{total_count}] Hashing {} {}", app.id, ver.version),
+                                let _ = prog_tx.send((
+                                    format!(
+                                        "[{}/{}] Hashing {} {}",
+                                        job.idx, total_count, job.app_id, job.ver_str
+                                    ),
                                     0,
                                     existing_size,
-                                );
+                                ));
                                 let fp = final_path.clone();
                                 tokio::task::spawn_blocking(move || sha256_file(&fp))
                                     .await
                                     .map_err(|e| ArtelError::Io(io::Error::other(e)))??
                             };
-                            let sha_ok = match &art.sha256 {
+                            let sha_ok = match &job.art.sha256 {
                                 Some(expected) => sha.eq_ignore_ascii_case(expected),
                                 None => true,
                             };
                             if sha_ok {
                                 Some((existing_size, sha))
                             } else {
-                                // Cached hash might be stale if upstream re-published; verify actual file bytes.
                                 let fp = final_path.clone();
-                                let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&fp))
-                                    .await
-                                    .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
-                                match &art.sha256 {
-                                    Some(expected) if actual_sha.eq_ignore_ascii_case(expected) => {
+                                let actual_sha =
+                                    tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                        .await
+                                        .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                                match &job.art.sha256 {
+                                    Some(expected)
+                                        if actual_sha.eq_ignore_ascii_case(expected) =>
+                                    {
                                         Some((existing_size, actual_sha))
                                     }
                                     _ => None,
@@ -1146,21 +1223,24 @@ impl LauncherCore {
                     let (size_now, sha256) = if let Some(ok) = existing_verified {
                         ok
                     } else {
-                        let label = format!("[{idx}/{total_count}] {} {}", app.id, ver.version);
-                        let dl_res = self
+                        let label = format!(
+                            "[{}/{}] {} {}",
+                            job.idx, total_count, job.app_id, job.ver_str
+                        );
+                        let ptx = prog_tx.clone();
+                        let dl_res = core_clone
                             .download_file_cancellable(
-                                &art.url,
+                                &job.art.url,
                                 &stage_path,
-                                art.size,
+                                job.art.size,
                                 cancel.as_deref(),
                                 &mut |done, total| {
-                                    on_progress(label.clone(), done, total);
+                                    let _ = ptx.send((label.clone(), done, total));
                                 },
                             )
                             .await;
                         if let Err(err) = dl_res {
                             let _ = fs::remove_file(&stage_path);
-                            let _ = fs::remove_dir_all(&local_staging);
                             return Err(err);
                         }
                         check_cancel(&cancel)?;
@@ -1170,18 +1250,16 @@ impl LauncherCore {
                             .await
                             .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
                         let sz = fs::metadata(&stage_path)?.len();
-                        if art.size > 0 && sz != art.size {
+                        if job.art.size > 0 && sz != job.art.size {
                             let _ = fs::remove_file(&stage_path);
-                            let _ = fs::remove_dir_all(&local_staging);
                             return Err(ArtelError::InvalidRegistry(format!(
                                 "size mismatch for {} {}: expected {}, got {}",
-                                app.id, ver.version, art.size, sz
+                                job.app_id, job.ver_str, job.art.size, sz
                             )));
                         }
-                        if let Some(expected) = &art.sha256 {
+                        if let Some(expected) = &job.art.sha256 {
                             if !sha.eq_ignore_ascii_case(expected) {
                                 let _ = fs::remove_file(&stage_path);
-                                let _ = fs::remove_dir_all(&local_staging);
                                 return Err(ArtelError::ChecksumMismatch {
                                     expected: expected.clone(),
                                     actual: sha,
@@ -1189,7 +1267,7 @@ impl LauncherCore {
                             }
                         }
 
-                        on_progress(format!("Copying {label}"), sz, sz);
+                        let _ = prog_tx.send((format!("Copying {label}"), sz, sz));
                         if let Some(parent) = final_path.parent() {
                             fs::create_dir_all(parent)?;
                         }
@@ -1205,7 +1283,6 @@ impl LauncherCore {
                         if let Err(err) = copy_res {
                             let _ = fs::remove_file(&tmp_dest);
                             let _ = fs::remove_file(&stage_path);
-                            let _ = fs::remove_dir_all(&local_staging);
                             return Err(err);
                         }
                         if final_path.exists() {
@@ -1232,37 +1309,65 @@ impl LauncherCore {
                         (sz, sha)
                     };
 
-                    artifacts_exported += 1;
-                    mirrored_artifacts.push(Artifact {
-                        os: art.os.clone(),
-                        arch: art.arch.clone(),
-                        kind: art.kind.clone(),
+                    let done_n = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = prog_tx.send((
+                        format!("{done_n}/{total_count} done · {} {}", job.app_id, job.ver_str),
+                        done_n as u64,
+                        total_count as u64,
+                    ));
+
+                    Ok(Artifact {
+                        os: job.art.os,
+                        arch: job.art.arch,
+                        kind: job.art.kind,
                         url: rel_path,
                         sha256: Some(sha256),
                         size: size_now,
-                        entry: art.entry.clone(),
-                    });
+                        entry: job.art.entry,
+                    })
                 }
-                mirrored_versions.push(VersionEntry {
-                    version: ver.version.clone(),
-                    released_at: ver.released_at.clone(),
-                    notes: ver.notes.clone(),
-                    artifacts: mirrored_artifacts,
-                });
-            }
+                .await;
 
-            mirrored_apps.push(AppEntry {
-                id: app.id.clone(),
-                name: app.name.clone(),
-                tagline: app.tagline.clone(),
-                repo: app.repo.clone(),
-                runtime: app.runtime.clone(),
-                preserve_files: app.preserve_files.clone(),
-                default_args: app.default_args.clone(),
-                health_url: app.health_url.clone(),
-                icon: app.icon.clone(),
-                versions: mirrored_versions,
+                (job.app_idx, job.ver_idx, job.art_idx, job.app_id, job.ver_str, res)
             });
+        }
+        drop(prog_tx);
+
+        let mut artifacts_exported = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut placed: Vec<(usize, usize, usize, Artifact)> = Vec::new();
+
+        while !join_set.is_empty() {
+            while let Ok((label, done, total)) = prog_rx.try_recv() {
+                on_progress(label, done, total);
+            }
+            match tokio::time::timeout(Duration::from_millis(150), join_set.join_next()).await {
+                Ok(Some(Ok((app_idx, ver_idx, art_idx, app_id, ver_str, res)))) => match res {
+                    Ok(art) => {
+                        artifacts_exported += 1;
+                        placed.push((app_idx, ver_idx, art_idx, art));
+                    }
+                    Err(ArtelError::Cancelled) => {
+                        join_set.abort_all();
+                        let _ = fs::remove_dir_all(&local_staging);
+                        return Err(ArtelError::Cancelled);
+                    }
+                    Err(err) => {
+                        failed.push(format!("{app_id} {ver_str}: {err}"));
+                    }
+                },
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        while let Ok((label, done, total)) = prog_rx.try_recv() {
+            on_progress(label, done, total);
+        }
+
+        placed.sort_by_key(|(a, v, i, _)| (*a, *v, *i));
+        for (app_idx, ver_idx, _art_idx, art) in placed {
+            mirrored_apps[app_idx].versions[ver_idx].artifacts.push(art);
         }
 
         check_cancel(&cancel)?;
@@ -1300,6 +1405,7 @@ impl LauncherCore {
             artifacts_exported,
             launcher_exported,
             manifest_path: manifest_path.to_string_lossy().to_string(),
+            failed,
         })
     }
 
@@ -1949,6 +2055,46 @@ impl LauncherCore {
     }
 
     async fn download_file_cancellable<F>(
+        &self,
+        url: &str,
+        dest: &Path,
+        fallback_total: u64,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) + Send,
+    {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_err = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self
+                .download_file_once_cancellable(url, dest, fallback_total, cancel, on_progress)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(ArtelError::Cancelled) => return Err(ArtelError::Cancelled),
+                Err(err @ ArtelError::Http(_)) | Err(err @ ArtelError::Io(_))
+                    if is_http_url(url) && attempt < MAX_ATTEMPTS =>
+                {
+                    let _ = fs::remove_file(dest);
+                    last_err = Some(err);
+                    let delay = Duration::from_secs(1u64 << (attempt - 1));
+                    tokio::time::sleep(delay).await;
+                    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        return Err(ArtelError::Cancelled);
+                    }
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ArtelError::Io(io::Error::other("download failed"))))
+    }
+
+    async fn download_file_once_cancellable<F>(
         &self,
         url: &str,
         dest: &Path,

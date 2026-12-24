@@ -163,3 +163,88 @@ fn mirror_all_versions_skips_valid_and_redownloads_corrupt_or_truncated() {
     let _ = fs::remove_dir_all(&root);
     });
 }
+
+#[test]
+fn mirror_skips_failed_artifact_and_reports_it() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ok_bytes = b"good-artifact-bytes".to_vec();
+        let ok_sha = sha256_hex(&ok_bytes);
+        let mut files = HashMap::new();
+        files.insert("/ok.zip".to_string(), ok_bytes.clone());
+        let (base, counts) = spawn_counting_server(files);
+
+        let reg = Registry {
+            schema_version: 1,
+            generated_at: "2026-12-24T00:00:00Z".to_string(),
+            apps: vec![AppEntry {
+                id: "demo-app".to_string(),
+                name: "Demo".to_string(),
+                tagline: "Demo app".to_string(),
+                repo: "artel-oss/demo".to_string(),
+                runtime: RuntimeKind::Native,
+                preserve_files: vec![],
+                default_args: vec![],
+                health_url: None,
+                icon: None,
+                versions: vec![
+                    VersionEntry {
+                        version: "2.0.0".to_string(),
+                        released_at: "2026-12-24T00:00:00Z".to_string(),
+                        notes: String::new(),
+                        artifacts: vec![Artifact {
+                            os: "windows".to_string(),
+                            arch: "x64".to_string(),
+                            kind: ArtifactType::Zip,
+                            url: format!("{base}/missing.zip"),
+                            sha256: None,
+                            size: 0,
+                            entry: "demo.exe".to_string(),
+                        }],
+                    },
+                    VersionEntry {
+                        version: "1.0.0".to_string(),
+                        released_at: "2026-12-23T00:00:00Z".to_string(),
+                        notes: String::new(),
+                        artifacts: vec![Artifact {
+                            os: "windows".to_string(),
+                            arch: "x64".to_string(),
+                            kind: ArtifactType::Zip,
+                            url: format!("{base}/ok.zip"),
+                            sha256: Some(ok_sha),
+                            size: ok_bytes.len() as u64,
+                            entry: "demo.exe".to_string(),
+                        }],
+                    },
+                ],
+            }],
+        };
+
+        let root = std::env::temp_dir().join(format!("artel-mirror-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let core = LauncherCore::new(root.join("data"));
+        let mirror_dir = root.join("mirror");
+
+        let rep = core
+            .export_mirror_cancellable(&reg, &mirror_dir, false, false, None, |_, _, _| {})
+            .await
+            .unwrap();
+        assert_eq!(rep.artifacts_exported, 1);
+        assert_eq!(rep.failed.len(), 1);
+        assert!(rep.failed[0].contains("2.0.0"));
+        assert_eq!(counts.lock().unwrap().get("/ok.zip").copied().unwrap_or(0), 1);
+
+        let exported: Registry =
+            serde_json::from_str(&fs::read_to_string(mirror_dir.join("registry.json")).unwrap())
+                .unwrap();
+        let v2 = exported.apps[0].versions.iter().find(|v| v.version == "2.0.0").unwrap();
+        let v1 = exported.apps[0].versions.iter().find(|v| v.version == "1.0.0").unwrap();
+        assert!(v2.artifacts.is_empty());
+        assert_eq!(v1.artifacts.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    });
+}
