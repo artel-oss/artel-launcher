@@ -389,6 +389,9 @@ struct AppState {
     mirror_running: Arc<AtomicBool>,
     mirror_cancel: Arc<AtomicBool>,
     install_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    state_lock: Arc<Mutex<()>>,
+    config_lock: Arc<Mutex<()>>,
+    loaded_registry: Arc<Mutex<Option<Registry>>>,
 }
 
 struct ResetBoolGuard(Arc<AtomicBool>);
@@ -449,6 +452,9 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
         }
     };
 
+    if let Ok(mut reg_guard) = app_state.loaded_registry.lock() {
+        *reg_guard = Some(registry.clone());
+    }
     let state = app_state.core.load_state().map_err(|e| e.to_string())?;
     let running_ids = state
         .apps
@@ -478,6 +484,7 @@ fn set_registry_source(
     app_state: State<'_, AppState>,
     source: String,
 ) -> Result<LauncherConfig, String> {
+    let _cfg_guard = app_state.config_lock.lock().map_err(|_| "Config lock poisoned".to_string())?;
     let mut config = app_state.core.load_config().unwrap_or_default();
     let trimmed = source.trim();
     config.registry_source = if trimmed.is_empty() {
@@ -494,6 +501,7 @@ fn set_registry_source(
 
 #[tauri::command]
 fn set_locale(app_state: State<'_, AppState>, locale: String) -> Result<LauncherConfig, String> {
+    let _cfg_guard = app_state.config_lock.lock().map_err(|_| "Config lock poisoned".to_string())?;
     let mut config = app_state.core.load_config().unwrap_or_default();
     config.locale = match locale.trim().to_lowercase().as_str() {
         "ru" => "ru".to_string(),
@@ -512,6 +520,7 @@ fn set_mirror_dir(
     app_state: State<'_, AppState>,
     mirror_dir: String,
 ) -> Result<LauncherConfig, String> {
+    let _cfg_guard = app_state.config_lock.lock().map_err(|_| "Config lock poisoned".to_string())?;
     let mut config = app_state.core.load_config().unwrap_or_default();
     config.mirror_dir = mirror_dir.trim().to_string();
     app_state
@@ -638,11 +647,27 @@ async fn install_app(
 ) -> Result<InstalledApp, String> {
     let cfg = app_state.core.load_config().unwrap_or_default();
     let mirror_dir = resolve_local_mirror_dir(&cfg.registry_source);
-    artel_core::validate_app_entry_with_mirror(&app, mirror_dir.as_deref())
+    // Trust boundary: if a registry is loaded in memory, resolve AppEntry from it rather than
+    // trusting arbitrary artifact URLs/hashes/preserve_files from the WebView.
+    let trusted_app = if let Ok(reg_guard) = app_state.loaded_registry.lock() {
+        if let Some(reg) = reg_guard.as_ref() {
+            reg.apps
+                .iter()
+                .find(|a| a.id == app.id)
+                .cloned()
+                .ok_or_else(|| format!("App '{}' not found in loaded registry", app.id))?
+        } else {
+            app
+        }
+    } else {
+        app
+    };
+    artel_core::validate_app_entry_with_mirror(&trusted_app, mirror_dir.as_deref())
         .map_err(|e| e.to_string())?;
     if !artel_core::is_safe_version(&version) {
         return Err(format!("unsafe version '{version}'"));
     }
+    let app = trusted_app;
     let app_id = app.id.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -718,14 +743,28 @@ fn launch_app(
     if !artel_core::is_safe_id(&app_id) {
         return Err(format!("unsafe app id '{app_id}'"));
     }
+    let (resolved_args, resolved_health) = if let Ok(reg_guard) = app_state.loaded_registry.lock() {
+        if let Some(entry) = reg_guard
+            .as_ref()
+            .and_then(|r| r.apps.iter().find(|a| a.id == app_id))
+        {
+            (entry.default_args.clone(), entry.health_url.clone())
+        } else {
+            (default_args, health_url)
+        }
+    } else {
+        (default_args, health_url)
+    };
+    let _state_guard = app_state.state_lock.lock().map_err(|_| "State lock poisoned".to_string())?;
     let pid = app_state
         .core
-        .launch_app(&app_id, &default_args)
+        .launch_app(&app_id, &resolved_args)
         .map_err(|e| e.to_string())?;
+    drop(_state_guard);
 
     // VodianoyBase opens its own browser page on startup; skip launcher auto-open to avoid duplicate tabs.
     // Only probe http/https loopback URLs to prevent arbitrary host/port probing via IPC.
-    if let Some(url) = health_url.filter(|_| app_id != "vodianoy-base") {
+    if let Some(url) = resolved_health.filter(|_| app_id != "vodianoy-base") {
         if let Ok(parsed) = url::Url::parse(url.trim()) {
             let is_loopback = matches!(
                 parsed.host_str(),
@@ -759,6 +798,7 @@ fn launch_app(
 
 #[tauri::command]
 fn stop_app(app_state: State<'_, AppState>, app_id: String) -> Result<bool, String> {
+    let _state_guard = app_state.state_lock.lock().map_err(|_| "State lock poisoned".to_string())?;
     app_state
         .core
         .stop_app(&app_id, Duration::from_secs(8))
@@ -772,11 +812,20 @@ fn uninstall_app(
     app_name: Option<String>,
     remove_user_data: Option<bool>,
 ) -> Result<(), String> {
+    let resolved_name = if let Ok(reg_guard) = app_state.loaded_registry.lock() {
+        reg_guard
+            .as_ref()
+            .and_then(|r| r.apps.iter().find(|a| a.id == app_id).map(|a| a.name.clone()))
+            .or(app_name)
+    } else {
+        app_name
+    };
+    let _state_guard = app_state.state_lock.lock().map_err(|_| "State lock poisoned".to_string())?;
     app_state
         .core
         .uninstall_app_with_options(
             &app_id,
-            app_name.as_deref(),
+            resolved_name.as_deref(),
             remove_user_data.unwrap_or(false),
         )
         .map_err(|e| e.to_string())
@@ -788,6 +837,7 @@ fn switch_app_version(
     app_id: String,
     version: String,
 ) -> Result<InstalledApp, String> {
+    let _state_guard = app_state.state_lock.lock().map_err(|_| "State lock poisoned".to_string())?;
     app_state
         .core
         .switch_app_version(&app_id, &version)
@@ -800,6 +850,7 @@ fn remove_app_version(
     app_id: String,
     version: String,
 ) -> Result<InstalledApp, String> {
+    let _state_guard = app_state.state_lock.lock().map_err(|_| "State lock poisoned".to_string())?;
     app_state
         .core
         .remove_app_version(&app_id, &version)
@@ -812,6 +863,7 @@ fn set_launch_args(
     app_id: String,
     args: String,
 ) -> Result<(), String> {
+    let _state_guard = app_state.state_lock.lock().map_err(|_| "State lock poisoned".to_string())?;
     app_state
         .core
         .set_launch_args(&app_id, args)
@@ -948,6 +1000,9 @@ pub fn run() {
         mirror_running: Arc::new(AtomicBool::new(false)),
         mirror_cancel: Arc::new(AtomicBool::new(false)),
         install_cancels: Arc::new(Mutex::new(BTreeMap::new())),
+        state_lock: Arc::new(Mutex::new(())),
+        config_lock: Arc::new(Mutex::new(())),
+        loaded_registry: Arc::new(Mutex::new(None)),
     };
     state.core.log_event("INFO", "Artel Launcher starting");
 
