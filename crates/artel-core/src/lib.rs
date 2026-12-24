@@ -670,10 +670,28 @@ pub struct LauncherCore {
 
 impl LauncherCore {
     pub fn new(data_dir: PathBuf) -> Self {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last() {
+                if prev.scheme() == "https" && attempt.url().scheme() == "http" {
+                    let is_loopback = matches!(
+                        attempt.url().host_str(),
+                        Some("127.0.0.1") | Some("localhost") | Some("[::1]")
+                    );
+                    if !is_loopback {
+                        return attempt.error("blocked HTTPS to HTTP redirect downgrade");
+                    }
+                }
+            }
+            attempt.follow()
+        });
         let http = reqwest::Client::builder()
             .user_agent("artel-launcher/0.1.0")
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(180))
+            .redirect(redirect_policy)
             .build()
             .unwrap_or_default();
         Self {
@@ -2271,6 +2289,8 @@ impl LauncherCore {
         F: FnMut(u64, u64) + Send,
     {
         const MAX_ATTEMPTS: usize = 4;
+        // Clear any stale partial file from a previous run so attempt 1 never appends across URLs/versions.
+        let _ = fs::remove_file(dest);
         let mut last_err = None;
         for attempt in 1..=MAX_ATTEMPTS {
             match self
@@ -2285,6 +2305,17 @@ impl LauncherCore {
                 Err(err @ ArtelError::Http(_)) | Err(err @ ArtelError::Io(_))
                     if is_http_url(url) && attempt < MAX_ATTEMPTS =>
                 {
+                    let non_retryable = match &err {
+                        ArtelError::Http(he) => matches!(
+                            he.status().map(|s| s.as_u16()),
+                            Some(400 | 401 | 403 | 404 | 407 | 410 | 451)
+                        ),
+                        _ => false,
+                    };
+                    if non_retryable {
+                        let _ = fs::remove_file(dest);
+                        return Err(err);
+                    }
                     // Keep partial file on disk so next attempt can resume via HTTP Range.
                     last_err = Some(err);
                     let delay_ms = 1000u64 << (attempt - 1);
@@ -2339,11 +2370,27 @@ impl LauncherCore {
         }
         let resp = req.send().await?;
         if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
-            on_progress(existing_len, existing_len);
-            return Ok(());
+            let _ = fs::remove_file(dest);
+            return Err(ArtelError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP 416 Range Not Satisfiable; resetting partial download",
+            )));
         }
         let mut resp = resp.error_for_status()?;
-        let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+        let content_range_ok = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|cr| cr.starts_with(&format!("bytes {existing_len}-")));
+        let is_partial =
+            resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 && content_range_ok;
+        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 && !content_range_ok {
+            let _ = fs::remove_file(dest);
+            return Err(ArtelError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP 206 returned unexpected Content-Range; resetting partial download",
+            )));
+        }
         let start_offset = if is_partial { existing_len } else { 0 };
         let total = if is_partial {
             resp.content_length()

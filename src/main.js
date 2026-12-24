@@ -296,7 +296,7 @@ async function openSettings(activeTab = "sources") {
         <p class="modal-sub">${escapeHtml(t("settingsSub"))}</p>
       </div>
       <div class="modal-head-actions">
-        <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
+        <button id="modalClose" class="btn btn-sm" title="Close" aria-label="Close">✕</button>
       </div>
     </div>
     <div class="modal-tabs">
@@ -304,7 +304,7 @@ async function openSettings(activeTab = "sources") {
       <button class="tab ${activeTab === "storage" ? "active" : ""}" data-stab="storage">${escapeHtml(t("tabStorage"))}</button>
       <button class="tab ${activeTab === "updates" ? "active" : ""}" data-stab="updates">${escapeHtml(t("tabUpdates"))}</button>
     </div>
-    <div id="modalError" class="modal-error" hidden></div>
+    <div id="modalError" class="modal-error" role="alert" aria-live="assertive" hidden></div>
     <div id="settingsBody" class="modal-body"></div>
   `;
   if (tabLoadErr) setModalError(tabLoadErr);
@@ -899,7 +899,7 @@ function render() {
             <p class="card-sub">${escapeHtml(app.tagline || "")}</p>
           </div>
         </div>
-        <button class="btn btn-sm" data-menu="${escapeHtml(app.id)}" title="Details">...</button>
+        <button class="btn btn-sm" data-menu="${escapeHtml(app.id)}" title="Details" aria-label="Details for ${escapeHtml(app.name)}">...</button>
       </div>
       <div class="meta">
         <span>${inst ? `${escapeHtml(t("installed"))}: ${escapeHtml(inst.current_version)}` : `${escapeHtml(t("available"))}: ${escapeHtml(latest?.version || "-")}`}${size ? ` · ${size}` : ""}</span>
@@ -1052,7 +1052,7 @@ function openDetails(app, inst, activeTab = "overview") {
         </div>
         <div class="modal-head-actions">
           <div id="headPrimary" class="actions"></div>
-          <button id="modalClose" class="btn btn-sm" title="Close">✕</button>
+          <button id="modalClose" class="btn btn-sm" title="Close" aria-label="Close">✕</button>
         </div>
       </div>
       <div class="modal-tabs">
@@ -1061,7 +1061,7 @@ function openDetails(app, inst, activeTab = "overview") {
         <button class="tab ${activeTab === "notes" ? "active" : ""}" data-mtab="notes">Release notes</button>
         ${inst ? `<button class="tab ${activeTab === "manage" ? "active" : ""}" data-mtab="manage">Manage</button>` : ""}
       </div>
-      <div id="modalError" class="modal-error" hidden></div>
+      <div id="modalError" class="modal-error" role="alert" aria-live="assertive" hidden></div>
       <div id="modalBody" class="modal-body"></div>
       <div class="modal-footer">
         <button id="srcLinkBtn" class="btn btn-sm">Source code</button>
@@ -1212,7 +1212,7 @@ function openDetails(app, inst, activeTab = "overview") {
             ${screenshots
               .map(
                 (s, i) => `
-                  <button class="gallery-thumb ${i === galleryIdx ? "active" : ""}" data-gidx="${i}" title="${escapeHtml(s.caption || "")}">
+                  <button class="gallery-thumb ${i === galleryIdx ? "active" : ""}" data-gidx="${i}" title="${escapeHtml(s.caption || "")}" aria-label="${escapeHtml(s.caption || `Screenshot ${i + 1}`)}" aria-pressed="${i === galleryIdx ? "true" : "false"}">
                     <img src="${escapeHtml(s.url)}" alt="" />
                   </button>
                 `

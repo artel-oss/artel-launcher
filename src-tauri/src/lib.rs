@@ -430,9 +430,19 @@ async fn load_dashboard(app_state: State<'_, AppState>) -> Result<DashboardPaylo
     {
         Ok(triple) => triple,
         Err(artel_core::ArtelError::InvalidSignature(msg)) => {
+            app_state
+                .core
+                .log_event("ERROR", &format!("load_dashboard invalid signature: {msg}"));
             return Err(format!("Invalid registry signature: {msg}"));
         }
-        Err(_) => {
+        Err(err) => {
+            app_state.core.log_event(
+                "WARN",
+                &format!(
+                    "load_dashboard failed for '{}', falling back to embedded registry: {err}",
+                    config.registry_source
+                ),
+            );
             let reg: Registry =
                 serde_json::from_str(EMBEDDED_FALLBACK_REGISTRY).map_err(|e| e.to_string())?;
             (reg, "embedded-fallback".to_string(), false)
