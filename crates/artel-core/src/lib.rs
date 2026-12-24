@@ -207,6 +207,10 @@ pub fn is_safe_version(version: &str) -> bool {
 }
 
 pub fn validate_app_entry(app: &AppEntry) -> Result<()> {
+    validate_app_entry_with_mirror(app, None)
+}
+
+pub fn validate_app_entry_with_mirror(app: &AppEntry, mirror_dir: Option<&Path>) -> Result<()> {
     if !is_safe_id(&app.id) {
         return Err(ArtelError::InvalidRegistry(format!(
             "unsafe app id '{}'",
@@ -267,7 +271,7 @@ pub fn validate_app_entry(app: &AppEntry) -> Result<()> {
                     })?;
                     let is_loopback = matches!(
                         parsed.host_str(),
-                        Some("127.0.0.1") | Some("localhost") | Some("::1")
+                        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
                     );
                     if parsed.scheme() == "http" && !is_loopback {
                         return Err(ArtelError::InvalidRegistry(format!(
@@ -276,12 +280,22 @@ pub fn validate_app_entry(app: &AppEntry) -> Result<()> {
                         )));
                     }
                 } else if !is_safe_rel_path(&art.url) {
-                    // Reject absolute local/UNC paths from registry metadata; local mirror loaders
-                    // resolve relative artifact paths against the mirror directory.
-                    return Err(ArtelError::InvalidRegistry(format!(
-                        "unsafe artifact path '{}' in '{}'",
-                        art.url, app.id
-                    )));
+                    let allowed_local = mirror_dir.is_some_and(|root| {
+                        let Ok(canon_root) = fs::canonicalize(root) else {
+                            return false;
+                        };
+                        let Ok(canon_art) = fs::canonicalize(&art.url) else {
+                            return false;
+                        };
+                        canon_art.starts_with(&canon_root) && canon_art.is_file()
+                    });
+                    if !allowed_local {
+                        // Reject absolute local/UNC paths outside the configured mirror dir.
+                        return Err(ArtelError::InvalidRegistry(format!(
+                            "unsafe artifact path '{}' in '{}'",
+                            art.url, app.id
+                        )));
+                    }
                 }
             }
             if let Some(sha) = &art.sha256 {
@@ -959,8 +973,9 @@ impl LauncherCore {
                 .unwrap_or_else(|| trimmed.to_string());
             let is_official = normalized.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL)
                 || normalized.eq_ignore_ascii_case(FALLBACK_REGISTRY_URL);
+            let fetch_url = if is_official { normalized.as_str() } else { trimmed };
             let mut primary = self
-                .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, is_official)
+                .fetch_registry_bytes_verified(fetch_url, DEFAULT_REGISTRY_PUBKEY, is_official)
                 .await;
             if primary.is_err()
                 && !matches!(primary, Err(ArtelError::InvalidSignature(_)))
@@ -1559,6 +1574,7 @@ impl LauncherCore {
                     .next()
                     .unwrap_or("");
                 let filename = if !raw_name.is_empty()
+                    && raw_name != "."
                     && !raw_name.contains("..")
                     && !raw_name.contains(':')
                     && !raw_name.contains('\0')
