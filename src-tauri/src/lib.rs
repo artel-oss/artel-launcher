@@ -650,7 +650,8 @@ fn launch_app(
         .launch_app(&app_id, &default_args)
         .map_err(|e| e.to_string())?;
 
-    if let Some(url) = health_url {
+    // VodianoyBase opens its own browser page on startup; skip launcher auto-open to avoid duplicate tabs.
+    if let Some(url) = health_url.filter(|_| app_id != "vodianoy-base") {
         std::thread::spawn(move || {
             let addr = url
                 .trim_start_matches("http://")
