@@ -52,6 +52,7 @@ const I18N = {
     launchOptions: "Launch options",
     saveOptions: "Save options",
     uninstall: "Uninstall",
+    purgeUserData: "Also remove settings, logs & cache",
     openAppFolder: "Open folder",
     activePill: "Active",
     useVersion: "Use",
@@ -111,6 +112,7 @@ const I18N = {
     launchOptions: "Параметры запуска",
     saveOptions: "Сохранить параметры",
     uninstall: "Удалить",
+    purgeUserData: "Также удалить настройки, логи и кэш",
     openAppFolder: "Открыть папку",
     activePill: "Активна",
     useVersion: "Выбрать",
@@ -1029,6 +1031,10 @@ function openDetails(app, inst, activeTab = "overview") {
           <span class="section-title">${escapeHtml(t("launchOptions"))}</span>
           <input id="argsInput" value="${escapeHtml(inst.launch_args || "")}" placeholder='--flag "value"' />
         </label>
+        <label class="check-row" style="margin-top:8px">
+          <input id="purgeDataChk" type="checkbox" />
+          <span>${escapeHtml(t("purgeUserData"))}</span>
+        </label>
         <div class="actions">
           <button id="saveArgsBtn" class="btn btn-primary">${escapeHtml(t("saveOptions"))}</button>
           <button id="openAppDirBtn" class="btn">${escapeHtml(t("openAppFolder"))}</button>
@@ -1071,9 +1077,14 @@ function openDetails(app, inst, activeTab = "overview") {
         });
       };
       const uninstallBtn = body.querySelector("#uninstallBtn");
+      const purgeDataChk = body.querySelector("#purgeDataChk");
       uninstallBtn.onclick = async () => {
         await runAction(`Uninstalling ${app.name}...`, uninstallBtn, async () => {
-          await invoke("uninstall_app", { appId: app.id });
+          await invoke("uninstall_app", {
+            appId: app.id,
+            appName: app.name,
+            removeUserData: Boolean(purgeDataChk?.checked),
+          });
           modalEl.close();
           await loadDashboard();
         });
