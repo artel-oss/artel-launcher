@@ -310,10 +310,82 @@ pub struct InstalledApp {
     pub pid: Option<u32>,
 }
 
-pub fn default_data_dir() -> PathBuf {
+pub fn legacy_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ArtelLauncher")
+}
+
+pub fn default_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Artel")
+        .join("Launcher")
+}
+
+/// One-time migration from legacy `ArtelLauncher/` to `Artel/Launcher/`.
+/// Safe and idempotent: does nothing if the new directory already exists.
+pub fn migrate_legacy_data_dir() {
+    let old_dir = legacy_data_dir();
+    let new_dir = default_data_dir();
+    if new_dir.exists() || !old_dir.exists() {
+        return;
+    }
+    if let Some(parent) = new_dir.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let _ = fs::rename(&old_dir, &new_dir);
+}
+
+/// Standard §6 ECOSYSTEM_RULES OS directories for a child application's user data/logs/cache.
+pub fn app_user_data_dirs(app_id: &str, app_name: &str) -> Vec<PathBuf> {
+    if !is_safe_id(app_id) {
+        return Vec::new();
+    }
+    let clean_name: String = app_name
+        .strip_prefix("Artel ")
+        .unwrap_or(app_name)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean_name.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            out.push(local.join("Artel").join(&clean_name));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let lib = home.join("Library");
+            out.push(lib.join("Application Support").join("Artel").join(&clean_name));
+            out.push(lib.join("Logs").join("Artel").join(&clean_name));
+            out.push(lib.join("Caches").join("Artel").join(&clean_name));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(cfg) = dirs::config_dir() {
+            out.push(cfg.join("artel").join(app_id));
+        }
+        if let Some(data) = dirs::data_dir() {
+            out.push(data.join("artel").join(app_id));
+        }
+        if let Some(state) = dirs::state_dir() {
+            out.push(state.join("artel").join(app_id));
+        }
+        if let Some(cache) = dirs::cache_dir() {
+            out.push(cache.join("artel").join(app_id));
+        }
+    }
+    out
 }
 
 pub fn current_os() -> &'static str {
@@ -1259,6 +1331,15 @@ impl LauncherCore {
     }
 
     pub fn uninstall_app(&self, app_id: &str) -> Result<()> {
+        self.uninstall_app_with_options(app_id, None, false)
+    }
+
+    pub fn uninstall_app_with_options(
+        &self,
+        app_id: &str,
+        app_name: Option<&str>,
+        remove_user_data: bool,
+    ) -> Result<()> {
         let mut state = self.load_state()?;
         if let Some(installed) = state.apps.get(app_id) {
             if let Some(pid) = installed.pid {
@@ -1285,6 +1366,14 @@ impl LauncherCore {
             }
             if let Some(err) = last_err {
                 return Err(err.into());
+            }
+        }
+        if remove_user_data {
+            let display = app_name.unwrap_or(app_id);
+            for data_dir in app_user_data_dirs(app_id, display) {
+                if data_dir.exists() {
+                    let _ = fs::remove_dir_all(&data_dir);
+                }
             }
         }
         state.apps.remove(app_id);

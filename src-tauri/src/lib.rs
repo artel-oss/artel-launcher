@@ -611,10 +611,19 @@ fn stop_app(app_state: State<'_, AppState>, app_id: String) -> Result<bool, Stri
 }
 
 #[tauri::command]
-fn uninstall_app(app_state: State<'_, AppState>, app_id: String) -> Result<(), String> {
+fn uninstall_app(
+    app_state: State<'_, AppState>,
+    app_id: String,
+    app_name: Option<String>,
+    remove_user_data: Option<bool>,
+) -> Result<(), String> {
     app_state
         .core
-        .uninstall_app(&app_id)
+        .uninstall_app_with_options(
+            &app_id,
+            app_name.as_deref(),
+            remove_user_data.unwrap_or(false),
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -736,6 +745,7 @@ fn set_autostart(handle: AppHandle, enabled: bool) -> Result<bool, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    artel_core::migrate_legacy_data_dir();
     let state = AppState {
         core: LauncherCore::new(default_data_dir()),
         mirror_cancel: Arc::new(AtomicBool::new(false)),
