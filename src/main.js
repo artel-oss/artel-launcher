@@ -212,6 +212,8 @@ const activeInstalls = new Set();
 const cancellingInstalls = new Set();
 let mirrorExportRunning = false;
 let mirrorCancelRequested = false;
+let lastMirrorStatus = "";
+let lastMirrorPct = 0;
 let updateAllCancelled = false;
 let modalRenderId = 0;
 
@@ -229,12 +231,15 @@ function attachProgressListener() {
     setStatus(`Downloading ${p.app_id}: ${mbDone} / ${mbTotal} MB (${pct}%)`);
   });
   listen("mirror-progress", (event) => {
+    if (!mirrorExportRunning) return;
     const p = event.payload;
     if (!p?.label) return;
     const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
     const mbDone = (p.downloaded / (1024 * 1024)).toFixed(1);
     const mbTotal = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
     const text = `Mirroring ${p.label}: ${mbDone} / ${mbTotal} MB (${pct}%)`;
+    lastMirrorStatus = text;
+    lastMirrorPct = pct;
     setStatus(text);
     const modalStatus = document.getElementById("mirrorStatus");
     if (modalStatus) modalStatus.textContent = text;
@@ -354,9 +359,9 @@ async function openSettings(activeTab = "sources") {
         <button id="cancelMirrorBtn" class="btn btn-danger" ${mirrorExportRunning ? "" : "hidden"} ${mirrorCancelRequested ? "disabled" : ""}>${escapeHtml(mirrorCancelRequested ? t("cancelling") : t("cancel"))}</button>
       </div>
       <div id="mirrorProgressWrap" class="progress-wrap" ${mirrorExportRunning ? "" : "hidden"}>
-        <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:0%"></div></div>
+        <div class="progress-bar"><div id="mirrorProgressFill" class="progress-fill" style="width:${mirrorExportRunning ? lastMirrorPct : 0}%"></div></div>
       </div>
-      <div id="mirrorStatus" class="hint"></div>
+      <div id="mirrorStatus" class="hint">${mirrorExportRunning ? escapeHtml(lastMirrorStatus) : ""}</div>
     `;
 
     const localeSelect = body.querySelector("#localeSelect");
@@ -424,11 +429,13 @@ async function openSettings(activeTab = "sources") {
     mirrorDirInput.disabled = mirrorExportRunning;
 
     cancelMirrorBtn.onclick = async () => {
+      if (!mirrorExportRunning || mirrorCancelRequested) return;
       mirrorCancelRequested = true;
       cancelMirrorBtn.disabled = true;
       cancelMirrorBtn.textContent = t("cancelling");
       const ms = document.getElementById("mirrorStatus");
       if (ms) ms.textContent = t("cancelling");
+      lastMirrorStatus = t("cancelling");
       setStatus(t("cancelling"));
       try {
         await invoke("cancel_export_mirror");
@@ -444,8 +451,18 @@ async function openSettings(activeTab = "sources") {
     };
 
     saveBtn.onclick = async () => {
+      const val = sourceInput.value.trim();
+      if (
+        val &&
+        !/^(https?:\/\/|file:\/\/)/i.test(val) &&
+        !val.includes("\\") &&
+        !val.includes("/")
+      ) {
+        setModalError("Invalid registry source: enter an HTTPS URL, file:// URI, or folder path.");
+        return;
+      }
       await runAction("Saving registry source...", saveBtn, async () => {
-        await invoke("set_registry_source", { source: sourceInput.value.trim() });
+        await invoke("set_registry_source", { source: val });
         if (reqId === modalRenderId && modalEl.open) modalEl.close();
         await loadDashboard();
       });
@@ -466,6 +483,8 @@ async function openSettings(activeTab = "sources") {
       }
       mirrorExportRunning = true;
       mirrorCancelRequested = false;
+      lastMirrorStatus = "Preparing export...";
+      lastMirrorPct = 0;
       refreshBtn.disabled = true;
       saveBtn.disabled = true;
       resetBtn.disabled = true;
