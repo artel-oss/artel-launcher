@@ -9,6 +9,9 @@ fn sample_app(id: &str, version: &str, entry: &str, preserve_files: Vec<String>)
         id: id.to_string(),
         name: "Test".to_string(),
         tagline: "Test app".to_string(),
+        description: None,
+        features: vec![],
+        screenshots: vec![],
         repo: "artel-oss/test".to_string(),
         runtime: RuntimeKind::Native,
         preserve_files,
@@ -124,4 +127,18 @@ fn rejects_ads_bad_artifact_url_and_remove_version_traversal() {
     assert!(core.remove_app_version("ok-app", "../../secret").is_err());
     assert!(core.remove_app_version("../evil", "1.0.0").is_err());
     let _ = fs::remove_dir_all(&root);
+
+    let mut rich = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    rich.description = Some("Long description".to_string());
+    rich.features.push(artel_core::FeatureItem {
+        title: "Offline sync".to_string(),
+        description: "SQL bundles".to_string(),
+    });
+    rich.screenshots.push(artel_core::ScreenshotItem {
+        url: "https://example.com/screen.png".to_string(),
+        caption: "Main view".to_string(),
+    });
+    assert!(validate_app_entry(&rich).is_ok());
+    rich.screenshots[0].url = "http://insecure.example.com/screen.png".to_string();
+    assert!(validate_app_entry(&rich).is_err());
 }

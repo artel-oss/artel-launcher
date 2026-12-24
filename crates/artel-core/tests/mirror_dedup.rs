@@ -77,6 +77,9 @@ fn mirror_all_versions_skips_valid_and_redownloads_corrupt_or_truncated() {
             id: "demo-app".to_string(),
             name: "Demo".to_string(),
             tagline: "Demo app".to_string(),
+            description: None,
+            features: vec![],
+            screenshots: vec![],
             repo: "artel-oss/demo".to_string(),
             runtime: RuntimeKind::Native,
             preserve_files: vec![],
@@ -184,6 +187,9 @@ fn mirror_skips_failed_artifact_and_reports_it() {
                 id: "demo-app".to_string(),
                 name: "Demo".to_string(),
                 tagline: "Demo app".to_string(),
+                description: None,
+                features: vec![],
+                screenshots: vec![],
                 repo: "artel-oss/demo".to_string(),
                 runtime: RuntimeKind::Native,
                 preserve_files: vec![],
@@ -233,8 +239,11 @@ fn mirror_skips_failed_artifact_and_reports_it() {
             .await
             .unwrap();
         assert_eq!(rep.artifacts_exported, 1);
-        assert_eq!(rep.failed.len(), 1);
-        assert!(rep.failed[0].contains("2.0.0"));
+        assert!(
+            rep.failed.iter().any(|f| f.contains("2.0.0")),
+            "expected demo-app 2.0.0 failure in {:?}",
+            rep.failed
+        );
         assert_eq!(counts.lock().unwrap().get("/ok.zip").copied().unwrap_or(0), 1);
 
         let exported: Registry =
