@@ -1098,24 +1098,53 @@ impl LauncherCore {
                     let stage_path =
                         local_staging.join(format!("{}-{}-{}", app.id, ver.version, filename));
 
-                    let (size_now, sha256) = if final_path.exists() {
+                    let existing_verified = if final_path.exists() {
                         let existing_size = fs::metadata(&final_path)?.len();
-                        let sha = if let Some(cached) =
-                            existing_hashes.get(&(rel_path.clone(), existing_size))
-                        {
-                            cached.clone()
+                        let size_ok = art.size == 0 || existing_size == art.size;
+                        if size_ok {
+                            let sha = if let Some(cached) =
+                                existing_hashes.get(&(rel_path.clone(), existing_size))
+                            {
+                                cached.clone()
+                            } else {
+                                on_progress(
+                                    format!("[{idx}/{total_count}] Hashing {} {}", app.id, ver.version),
+                                    0,
+                                    existing_size,
+                                );
+                                let fp = final_path.clone();
+                                tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                    .await
+                                    .map_err(|e| ArtelError::Io(io::Error::other(e)))??
+                            };
+                            let sha_ok = match &art.sha256 {
+                                Some(expected) => sha.eq_ignore_ascii_case(expected),
+                                None => true,
+                            };
+                            if sha_ok {
+                                Some((existing_size, sha))
+                            } else {
+                                // Cached hash might be stale if upstream re-published; verify actual file bytes.
+                                let fp = final_path.clone();
+                                let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                    .await
+                                    .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                                match &art.sha256 {
+                                    Some(expected) if actual_sha.eq_ignore_ascii_case(expected) => {
+                                        Some((existing_size, actual_sha))
+                                    }
+                                    _ => None,
+                                }
+                            }
                         } else {
-                            on_progress(
-                                format!("[{idx}/{total_count}] Hashing {} {}", app.id, ver.version),
-                                0,
-                                existing_size,
-                            );
-                            let fp = final_path.clone();
-                            tokio::task::spawn_blocking(move || sha256_file(&fp))
-                                .await
-                                .map_err(|e| ArtelError::Io(io::Error::other(e)))??
-                        };
-                        (existing_size, sha)
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let (size_now, sha256) = if let Some(ok) = existing_verified {
+                        ok
                     } else {
                         let label = format!("[{idx}/{total_count}] {} {}", app.id, ver.version);
                         let dl_res = self
@@ -1141,6 +1170,24 @@ impl LauncherCore {
                             .await
                             .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
                         let sz = fs::metadata(&stage_path)?.len();
+                        if art.size > 0 && sz != art.size {
+                            let _ = fs::remove_file(&stage_path);
+                            let _ = fs::remove_dir_all(&local_staging);
+                            return Err(ArtelError::InvalidRegistry(format!(
+                                "size mismatch for {} {}: expected {}, got {}",
+                                app.id, ver.version, art.size, sz
+                            )));
+                        }
+                        if let Some(expected) = &art.sha256 {
+                            if !sha.eq_ignore_ascii_case(expected) {
+                                let _ = fs::remove_file(&stage_path);
+                                let _ = fs::remove_dir_all(&local_staging);
+                                return Err(ArtelError::ChecksumMismatch {
+                                    expected: expected.clone(),
+                                    actual: sha,
+                                });
+                            }
+                        }
 
                         on_progress(format!("Copying {label}"), sz, sz);
                         if let Some(parent) = final_path.parent() {
@@ -1365,26 +1412,30 @@ impl LauncherCore {
                         return Err(err.into());
                     }
                     let _ = fs::remove_file(&stage_path);
+                    downloaded_any = true;
                 }
                 let rel_url = match &version_dir_name {
                     Some(ver) => format!("launcher/{ver}/{filename}"),
                     None => format!("launcher/{filename}"),
                 };
                 entry["url"] = serde_json::Value::String(rel_url);
-                downloaded_any = true;
             }
             for k in dropped_keys {
                 platforms.remove(&k);
             }
         }
 
-        if downloaded_any {
-            let out_path = launcher_dir.join("latest.json");
+        let out_path = launcher_dir.join("latest.json");
+        let has_platforms = json
+            .get("platforms")
+            .and_then(|v| v.as_object())
+            .is_some_and(|p| !p.is_empty());
+        if has_platforms && (downloaded_any || !out_path.exists()) {
             let tmp = launcher_dir.join("latest.json.tmp");
             fs::write(&tmp, serde_json::to_vec_pretty(&json)?)?;
             fs::rename(tmp, out_path)?;
         }
-        Ok(downloaded_any)
+        Ok(downloaded_any || has_platforms)
     }
 
     pub fn is_pid_running(pid: u32) -> bool {
@@ -1473,18 +1524,34 @@ impl LauncherCore {
         fs::create_dir_all(&staging)?;
 
         let archive_path = staging.join(format!("{}-{}.download", app.id, version.version));
-        self.download_file_cancellable(
-            &artifact.url,
-            &archive_path,
-            artifact.size,
-            cancel,
-            &mut on_progress,
-        )
-        .await?;
+        if let Err(err) = self
+            .download_file_cancellable(
+                &artifact.url,
+                &archive_path,
+                artifact.size,
+                cancel,
+                &mut on_progress,
+            )
+            .await
+        {
+            let _ = fs::remove_file(&archive_path);
+            return Err(err);
+        }
 
         if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             let _ = fs::remove_file(&archive_path);
             return Err(ArtelError::Cancelled);
+        }
+
+        if artifact.size > 0 {
+            let actual_size = fs::metadata(&archive_path)?.len();
+            if actual_size != artifact.size {
+                let _ = fs::remove_file(&archive_path);
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "size mismatch for {} {}: expected {}, got {}",
+                    app.id, version.version, artifact.size, actual_size
+                )));
+            }
         }
 
         if let Some(expected) = &artifact.sha256 {
