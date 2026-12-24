@@ -410,6 +410,9 @@ pub fn legacy_data_dir() -> PathBuf {
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("ARTEL_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Artel")
@@ -417,6 +420,9 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 pub fn default_apps_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("ARTEL_APPS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Artel")
