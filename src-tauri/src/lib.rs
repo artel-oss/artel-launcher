@@ -1,6 +1,7 @@
 use artel_core::{
-    default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore, LauncherState,
-    MirrorReport, Registry, StorageInfo, DEFAULT_LAUNCHER_UPDATE_URL, DEFAULT_REGISTRY_URL,
+    default_apps_dir, default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore,
+    LauncherState, MirrorReport, Registry, StorageInfo, DEFAULT_LAUNCHER_UPDATE_URL,
+    DEFAULT_REGISTRY_URL,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -747,7 +748,7 @@ fn set_autostart(handle: AppHandle, enabled: bool) -> Result<bool, String> {
 pub fn run() {
     artel_core::migrate_legacy_data_dir();
     let state = AppState {
-        core: LauncherCore::new(default_data_dir()),
+        core: LauncherCore::new_with_apps_dir(default_data_dir(), default_apps_dir()),
         mirror_cancel: Arc::new(AtomicBool::new(false)),
         install_cancels: Arc::new(Mutex::new(BTreeMap::new())),
     };
