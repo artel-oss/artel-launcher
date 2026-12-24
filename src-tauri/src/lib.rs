@@ -31,6 +31,27 @@ struct LauncherUpdateInfo {
     endpoint: String,
 }
 
+fn percent_decode_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn resolve_local_mirror_dir(registry_source: &str) -> Option<PathBuf> {
     let trimmed = registry_source.trim();
     if trimmed.is_empty()
@@ -39,8 +60,14 @@ fn resolve_local_mirror_dir(registry_source: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let clean = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
-    let raw_path = PathBuf::from(clean);
+    let raw_path = if trimmed.starts_with("file://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .unwrap_or_else(|| PathBuf::from(trimmed.strip_prefix("file:///").unwrap_or(trimmed)))
+    } else {
+        PathBuf::from(trimmed)
+    };
     if raw_path.is_dir() {
         Some(raw_path)
     } else {
@@ -162,20 +189,25 @@ fn start_local_mirror_server(mirror_dir: PathBuf) -> Result<LocalMirrorServer, S
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&body);
                     } else if let Some(rel) = path_only.strip_prefix("/launcher/") {
-                        let segments: Vec<&str> = rel.split('/').collect();
-                        let valid_rel = (segments.len() == 1 || segments.len() == 2)
-                            && segments.iter().all(|s| {
+                        let decoded_segments: Vec<String> = rel
+                            .split('/')
+                            .map(percent_decode_segment)
+                            .collect();
+                        let valid_rel = (decoded_segments.len() == 1 || decoded_segments.len() == 2)
+                            && decoded_segments.iter().all(|s| {
                                 !s.is_empty()
-                                    && *s != ".."
+                                    && s != ".."
+                                    && !s.contains('/')
                                     && !s.contains('\\')
                                     && !s.contains(':')
+                                    && !s.contains('\0')
                             });
                         if !valid_rel {
                             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             continue;
                         }
                         let mut target = launcher_dir.clone();
-                        for seg in segments {
+                        for seg in decoded_segments {
                             target.push(seg);
                         }
                         let (Ok(canon_root), Ok(canon_target)) = (
@@ -651,23 +683,34 @@ fn launch_app(
         .map_err(|e| e.to_string())?;
 
     // VodianoyBase opens its own browser page on startup; skip launcher auto-open to avoid duplicate tabs.
+    // Only probe http/https loopback URLs to prevent arbitrary host/port probing via IPC.
     if let Some(url) = health_url.filter(|_| app_id != "vodianoy-base") {
-        std::thread::spawn(move || {
-            let addr = url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            for _ in 0..40 {
-                if std::net::TcpStream::connect(&addr).is_ok() {
-                    let _ = open_url(url);
-                    return;
+        if let Ok(parsed) = url::Url::parse(url.trim()) {
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("127.0.0.1") | Some("localhost") | Some("::1")
+            );
+            if (parsed.scheme() == "http" || parsed.scheme() == "https") && is_loopback {
+                if let Some(port) = parsed.port_or_known_default() {
+                    let host = parsed.host_str().unwrap_or("127.0.0.1");
+                    let addr = if host.contains(':') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    let safe_url = parsed.as_str().to_string();
+                    std::thread::spawn(move || {
+                        for _ in 0..40 {
+                            if std::net::TcpStream::connect(&addr).is_ok() {
+                                let _ = open_url(safe_url);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(400));
+                        }
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(400));
             }
-        });
+        }
     }
 
     Ok(pid)
@@ -751,9 +794,13 @@ fn open_app_dir(app_state: State<'_, AppState>, app_id: String) -> Result<(), St
     }
     let state = app_state.core.load_state().map_err(|e| e.to_string())?;
     let target = if let Some(inst) = state.apps.get(&app_id) {
-        let ver_dir = app_state.core.version_dir(&app_id, &inst.current_version);
-        if ver_dir.exists() {
-            ver_dir
+        if artel_core::is_safe_version(&inst.current_version) {
+            let ver_dir = app_state.core.version_dir(&app_id, &inst.current_version);
+            if ver_dir.exists() {
+                ver_dir
+            } else {
+                app_state.core.apps_dir().join(&app_id)
+            }
         } else {
             app_state.core.apps_dir().join(&app_id)
         }

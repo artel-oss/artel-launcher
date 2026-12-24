@@ -178,7 +178,7 @@ pub fn is_safe_id(id: &str) -> bool {
 }
 
 pub fn is_safe_rel_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
         return false;
     }
     let path = Path::new(rel);
@@ -250,6 +250,39 @@ pub fn validate_app_entry(app: &AppEntry) -> Result<()> {
                     "unsafe entry '{}' in '{}'",
                     art.entry, app.id
                 )));
+            }
+            if !art.url.is_empty() {
+                if art.url.chars().any(|c| c.is_control()) {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "unsafe artifact url in '{}'",
+                        app.id
+                    )));
+                }
+                if is_http_url(&art.url) {
+                    let parsed = reqwest::Url::parse(&art.url).map_err(|_| {
+                        ArtelError::InvalidRegistry(format!(
+                            "invalid artifact url '{}' in '{}'",
+                            art.url, app.id
+                        ))
+                    })?;
+                    let is_loopback = matches!(
+                        parsed.host_str(),
+                        Some("127.0.0.1") | Some("localhost") | Some("::1")
+                    );
+                    if parsed.scheme() == "http" && !is_loopback {
+                        return Err(ArtelError::InvalidRegistry(format!(
+                            "insecure artifact url '{}' in '{}'",
+                            art.url, app.id
+                        )));
+                    }
+                } else if !is_safe_rel_path(&art.url) {
+                    // Reject absolute local/UNC paths from registry metadata; local mirror loaders
+                    // resolve relative artifact paths against the mirror directory.
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "unsafe artifact path '{}' in '{}'",
+                        art.url, app.id
+                    )));
+                }
             }
             if let Some(sha) = &art.sha256 {
                 if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -591,6 +624,8 @@ impl LauncherCore {
     pub fn new(data_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("artel-launcher/0.1.0")
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_default();
         Self {
@@ -625,9 +660,18 @@ impl LauncherCore {
 
     pub fn save_config(&self, config: &LauncherConfig) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        let tmp = self.data_dir.join("config.json.tmp");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .data_dir
+            .join(format!("config.json.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
-        fs::rename(tmp, self.config_path())?;
+        if let Err(err) = fs::rename(&tmp, self.config_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -710,9 +754,18 @@ impl LauncherCore {
 
     pub fn save_state(&self, state: &LauncherState) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        let tmp = self.data_dir.join("state.json.tmp");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .data_dir
+            .join(format!("state.json.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
-        fs::rename(tmp, self.state_path())?;
+        if let Err(err) = fs::rename(&tmp, self.state_path()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -896,13 +949,22 @@ impl LauncherCore {
     pub async fn load_registry_with_meta(&self, source: &str) -> Result<(Registry, String, bool)> {
         let trimmed = source.trim();
         if is_http_url(trimmed) {
-            let is_official = trimmed == DEFAULT_REGISTRY_URL || trimmed == FALLBACK_REGISTRY_URL;
+            let normalized = reqwest::Url::parse(trimmed)
+                .ok()
+                .map(|mut u| {
+                    u.set_query(None);
+                    u.set_fragment(None);
+                    u.to_string()
+                })
+                .unwrap_or_else(|| trimmed.to_string());
+            let is_official = normalized.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL)
+                || normalized.eq_ignore_ascii_case(FALLBACK_REGISTRY_URL);
             let mut primary = self
                 .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, is_official)
                 .await;
             if primary.is_err()
                 && !matches!(primary, Err(ArtelError::InvalidSignature(_)))
-                && trimmed == DEFAULT_REGISTRY_URL
+                && normalized.eq_ignore_ascii_case(DEFAULT_REGISTRY_URL)
             {
                 primary = self
                     .fetch_registry_bytes_verified(
@@ -943,7 +1005,7 @@ impl LauncherCore {
                         let (reg, verified) = self.load_registry_file_with_meta(
                             &cache,
                             DEFAULT_REGISTRY_PUBKEY,
-                            false,
+                            is_official,
                         )?;
                         Ok((reg, "cache".to_string(), verified))
                     } else {
@@ -1166,18 +1228,20 @@ impl LauncherCore {
                 let rel_path = format!("artifacts/{}/{}/{}", job.app_id, job.ver_str, filename)
                     .replace('\\', "/");
                 let final_path = dest_dir.join(&rel_path);
-                let stage_path = local_staging
-                    .join(format!("{}-{}-{}", job.app_id, job.ver_str, filename));
+                let stage_path = local_staging.join(format!(
+                    "{}-{}-{}-{}-{}-{}",
+                    job.idx, job.art.os, job.art.arch, job.app_id, job.ver_str, filename
+                ));
 
                 let res: Result<Artifact> = async {
                     let existing_verified = if final_path.exists() {
                         let existing_size = fs::metadata(&final_path)?.len();
                         let size_ok = job.art.size == 0 || existing_size == job.art.size;
                         if size_ok {
-                            let sha = if let Some(cached) =
+                            let (sha, was_cached) = if let Some(cached) =
                                 existing_hashes.get(&(rel_path.clone(), existing_size))
                             {
-                                cached.clone()
+                                (cached.clone(), true)
                             } else {
                                 let _ = prog_tx.send((
                                     format!(
@@ -1188,9 +1252,10 @@ impl LauncherCore {
                                     existing_size,
                                 ));
                                 let fp = final_path.clone();
-                                tokio::task::spawn_blocking(move || sha256_file(&fp))
+                                let h = tokio::task::spawn_blocking(move || sha256_file(&fp))
                                     .await
-                                    .map_err(|e| ArtelError::Io(io::Error::other(e)))??
+                                    .map_err(|e| ArtelError::Io(io::Error::other(e)))??;
+                                (h, false)
                             };
                             let sha_ok = match &job.art.sha256 {
                                 Some(expected) => sha.eq_ignore_ascii_case(expected),
@@ -1198,7 +1263,7 @@ impl LauncherCore {
                             };
                             if sha_ok {
                                 Some((existing_size, sha))
-                            } else {
+                            } else if was_cached {
                                 let fp = final_path.clone();
                                 let actual_sha =
                                     tokio::task::spawn_blocking(move || sha256_file(&fp))
@@ -1212,6 +1277,8 @@ impl LauncherCore {
                                     }
                                     _ => None,
                                 }
+                            } else {
+                                None
                             }
                         } else {
                             None
@@ -1370,7 +1437,10 @@ impl LauncherCore {
             mirrored_apps[app_idx].versions[ver_idx].artifacts.push(art);
         }
 
-        check_cancel(&cancel)?;
+        if let Err(err) = check_cancel(&cancel) {
+            let _ = fs::remove_dir_all(&local_staging);
+            return Err(err);
+        }
         let launcher_exported = match self
             .export_launcher_mirror_cancellable(
                 DEFAULT_LAUNCHER_UPDATE_URL,
@@ -1386,22 +1456,28 @@ impl LauncherCore {
                 let _ = fs::remove_dir_all(&local_staging);
                 return Err(ArtelError::Cancelled);
             }
-            Err(_) => false,
+            Err(err) => {
+                failed.push(format!("launcher: {err}"));
+                false
+            }
         };
 
         let _ = fs::remove_dir_all(&local_staging);
 
-        let mirrored_registry = Registry {
-            schema_version: registry.schema_version,
-            generated_at: registry.generated_at.clone(),
-            apps: mirrored_apps,
-        };
-        let tmp_manifest = dest_dir.join("registry.json.tmp");
-        fs::write(&tmp_manifest, serde_json::to_vec_pretty(&mirrored_registry)?)?;
-        fs::rename(tmp_manifest, &manifest_path)?;
+        if artifacts_exported > 0 || failed.is_empty() || !manifest_path.exists() {
+            fs::create_dir_all(dest_dir)?;
+            let mirrored_registry = Registry {
+                schema_version: registry.schema_version,
+                generated_at: registry.generated_at.clone(),
+                apps: mirrored_apps,
+            };
+            let tmp_manifest = dest_dir.join("registry.json.tmp");
+            fs::write(&tmp_manifest, serde_json::to_vec_pretty(&mirrored_registry)?)?;
+            fs::rename(tmp_manifest, &manifest_path)?;
+        }
 
         Ok(MirrorReport {
-            apps_exported: mirrored_registry.apps.len(),
+            apps_exported: registry.apps.len(),
             artifacts_exported,
             launcher_exported,
             manifest_path: manifest_path.to_string_lossy().to_string(),
@@ -1448,7 +1524,7 @@ impl LauncherCore {
             .get("version")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+            .filter(|s| is_safe_version(s))
             .map(String::from);
 
         let launcher_dir = dest_dir.join("launcher");
@@ -1475,12 +1551,28 @@ impl LauncherCore {
                 else {
                     continue;
                 };
-                let filename = url_str
-                    .rsplit('/')
+                let raw_name = url_str
+                    .split(['?', '#'])
                     .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(platform_key.as_str())
-                    .to_string();
+                    .unwrap_or("")
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("");
+                let filename = if !raw_name.is_empty()
+                    && !raw_name.contains("..")
+                    && !raw_name.contains(':')
+                    && !raw_name.contains('\0')
+                {
+                    raw_name.to_string()
+                } else {
+                    format!(
+                        "{}.bin",
+                        platform_key
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .collect::<String>()
+                    )
+                };
                 let final_path = target_dir.join(&filename);
                 if !final_path.exists() {
                     let stage_path = local_staging.join(format!("launcher-{filename}"));
@@ -1763,6 +1855,11 @@ impl LauncherCore {
             }
         }
 
+        if !is_safe_version(&installed.current_version) || !is_safe_rel_path(&installed.entry) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe state entry/version for '{app_id}'"
+            )));
+        }
         let dir = self.version_dir(app_id, &installed.current_version);
         let exe = dir.join(&installed.entry);
 
@@ -1927,6 +2024,16 @@ impl LauncherCore {
     }
 
     pub fn switch_app_version(&self, app_id: &str, version: &str) -> Result<InstalledApp> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
+        if !is_safe_version(version) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe version '{version}'"
+            )));
+        }
         let mut state = self.load_state()?;
         let installed = state
             .apps
@@ -1955,6 +2062,16 @@ impl LauncherCore {
     }
 
     pub fn remove_app_version(&self, app_id: &str, version: &str) -> Result<InstalledApp> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
+        if !is_safe_version(version) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe version '{version}'"
+            )));
+        }
         let mut state = self.load_state()?;
         let installed = state
             .apps
@@ -1964,6 +2081,12 @@ impl LauncherCore {
             return Err(ArtelError::InvalidRegistry(format!(
                 "Cannot remove active version {version}; switch version or uninstall app"
             )));
+        }
+        if !installed.installed_versions.iter().any(|v| v == version) {
+            return Err(ArtelError::VersionNotFound(
+                app_id.to_string(),
+                version.to_string(),
+            ));
         }
         let dir = self.version_dir(app_id, version);
         if dir.exists() {
@@ -2079,10 +2202,15 @@ impl LauncherCore {
                 {
                     let _ = fs::remove_file(dest);
                     last_err = Some(err);
-                    let delay = Duration::from_secs(1u64 << (attempt - 1));
-                    tokio::time::sleep(delay).await;
-                    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                        return Err(ArtelError::Cancelled);
+                    let delay_ms = 1000u64 << (attempt - 1);
+                    let mut waited = 0u64;
+                    while waited < delay_ms {
+                        let step = (delay_ms - waited).min(100);
+                        tokio::time::sleep(Duration::from_millis(step)).await;
+                        waited += step;
+                        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            return Err(ArtelError::Cancelled);
+                        }
                     }
                 }
                 Err(err) => {
@@ -2345,8 +2473,14 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 fn artifact_filename(url: &str, app_id: &str, version: &str, kind: &ArtifactType) -> String {
-    if let Some(name) = url.rsplit(['/', '\\']).next() {
-        if !name.is_empty() && name.contains('.') {
+    let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(name) = clean_url.rsplit(['/', '\\']).next() {
+        if !name.is_empty()
+            && name.contains('.')
+            && !name.contains("..")
+            && !name.contains(':')
+            && !name.contains('\0')
+        {
             return name.to_string();
         }
     }
