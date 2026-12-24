@@ -193,6 +193,77 @@ pub fn is_safe_rel_path(rel: &str) -> bool {
     })
 }
 
+pub const MAX_SIG_BYTES: usize = 16 * 1024;
+pub const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MAX_EXTRACT_ENTRIES: usize = 50_000;
+
+pub fn is_safe_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn validate_app_entry(app: &AppEntry) -> Result<()> {
+    if !is_safe_id(&app.id) {
+        return Err(ArtelError::InvalidRegistry(format!(
+            "unsafe app id '{}'",
+            app.id
+        )));
+    }
+    if let Some(hu) = &app.health_url {
+        if !is_http_url(hu) || hu.chars().any(|c| c.is_control()) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe health_url '{hu}' in '{}'",
+                app.id
+            )));
+        }
+    }
+    if let Some(icon) = &app.icon {
+        if !icon.starts_with("https://") || icon.chars().any(|c| c.is_control()) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe icon '{icon}' in '{}'",
+                app.id
+            )));
+        }
+    }
+    for pf in &app.preserve_files {
+        if !is_safe_rel_path(pf) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe preserve_files path '{pf}' in '{}'",
+                app.id
+            )));
+        }
+    }
+    for ver in &app.versions {
+        if !is_safe_version(&ver.version) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe version '{}' in '{}'",
+                ver.version, app.id
+            )));
+        }
+        for art in &ver.artifacts {
+            if !is_safe_rel_path(&art.entry) {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "unsafe entry '{}' in '{}'",
+                    art.entry, app.id
+                )));
+            }
+            if let Some(sha) = &art.sha256 {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "invalid sha256 '{sha}' in '{}'",
+                        app.id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_registry(reg: &Registry) -> Result<()> {
     if reg.apps.len() > MAX_REGISTRY_APPS {
         return Err(ArtelError::InvalidRegistry(format!(
@@ -201,40 +272,7 @@ pub fn validate_registry(reg: &Registry) -> Result<()> {
         )));
     }
     for app in &reg.apps {
-        if !is_safe_id(&app.id) {
-            return Err(ArtelError::InvalidRegistry(format!(
-                "unsafe app id '{}'",
-                app.id
-            )));
-        }
-        for pf in &app.preserve_files {
-            if !is_safe_rel_path(pf) {
-                return Err(ArtelError::InvalidRegistry(format!(
-                    "unsafe preserve_files path '{pf}' in '{}'",
-                    app.id
-                )));
-            }
-        }
-        for ver in &app.versions {
-            if ver.version.is_empty()
-                || ver.version.contains("..")
-                || ver.version.contains('/')
-                || ver.version.contains('\\')
-            {
-                return Err(ArtelError::InvalidRegistry(format!(
-                    "unsafe version '{}' in '{}'",
-                    ver.version, app.id
-                )));
-            }
-            for art in &ver.artifacts {
-                if !is_safe_rel_path(&art.entry) {
-                    return Err(ArtelError::InvalidRegistry(format!(
-                        "unsafe entry '{}' in '{}'",
-                        art.entry, app.id
-                    )));
-                }
-            }
-        }
+        validate_app_entry(app)?;
     }
     Ok(())
 }
@@ -449,7 +487,12 @@ pub fn app_user_data_dirs(app_id: &str, app_name: &str) -> Vec<PathBuf> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    if clean_name.is_empty() {
+    if clean_name.is_empty()
+        || matches!(
+            clean_name.to_ascii_lowercase().as_str(),
+            "launcher" | "apps" | "artel"
+        )
+    {
         return Vec::new();
     }
 
@@ -690,24 +733,45 @@ impl LauncherCore {
         let mut sig_opt = None;
         if let Some(pk) = pubkey {
             let sig_url = format!("{url}.sig");
-            if let Ok(sig_resp) = self.http.get(&sig_url).send().await {
-                if sig_resp.status().is_success() {
+            match self.http.get(&sig_url).send().await {
+                Ok(sig_resp) if sig_resp.status().is_success() => {
                     let sig_is_html = sig_resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-                    if let Ok(sig_text) = sig_resp.text().await {
-                        if sig_is_html || sig_text.trim_start().starts_with('<') {
-                            return Err(ArtelError::InvalidRegistry(
-                                "received HTML instead of signature (possible proxy/firewall block)"
-                                    .to_string(),
-                            ));
+                    if let Some(len) = sig_resp.content_length() {
+                        if len as usize > MAX_SIG_BYTES {
+                            return Err(ArtelError::InvalidSignature(format!(
+                                "signature exceeds {MAX_SIG_BYTES} bytes ({len})"
+                            )));
                         }
-                        verify_registry_signature(&bytes, &sig_text, pk)?;
-                        sig_opt = Some(sig_text);
                     }
+                    let sig_bytes = sig_resp.bytes().await?;
+                    if sig_bytes.len() > MAX_SIG_BYTES {
+                        return Err(ArtelError::InvalidSignature(format!(
+                            "signature exceeds {MAX_SIG_BYTES} bytes ({})",
+                            sig_bytes.len()
+                        )));
+                    }
+                    let sig_text = String::from_utf8(sig_bytes.to_vec()).map_err(|_| {
+                        ArtelError::InvalidSignature("signature is not valid UTF-8".to_string())
+                    })?;
+                    if sig_is_html || sig_text.trim_start().starts_with('<') {
+                        return Err(ArtelError::InvalidRegistry(
+                            "received HTML instead of signature (possible proxy/firewall block)"
+                                .to_string(),
+                        ));
+                    }
+                    verify_registry_signature(&bytes, &sig_text, pk)?;
+                    sig_opt = Some(sig_text);
                 }
+                Ok(_) | Err(_) if require_signature => {
+                    return Err(ArtelError::InvalidSignature(
+                        "failed to fetch required registry.json.sig".to_string(),
+                    ));
+                }
+                _ => {}
             }
             if require_signature && sig_opt.is_none() {
                 return Err(ArtelError::InvalidSignature(
@@ -795,8 +859,9 @@ impl LauncherCore {
     pub async fn load_registry_with_meta(&self, source: &str) -> Result<(Registry, String, bool)> {
         let trimmed = source.trim();
         if is_http_url(trimmed) {
+            let is_official = trimmed == DEFAULT_REGISTRY_URL || trimmed == FALLBACK_REGISTRY_URL;
             let mut primary = self
-                .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, false)
+                .fetch_registry_bytes_verified(trimmed, DEFAULT_REGISTRY_PUBKEY, is_official)
                 .await;
             if primary.is_err()
                 && !matches!(primary, Err(ArtelError::InvalidSignature(_)))
@@ -806,7 +871,7 @@ impl LauncherCore {
                     .fetch_registry_bytes_verified(
                         FALLBACK_REGISTRY_URL,
                         DEFAULT_REGISTRY_PUBKEY,
-                        false,
+                        true,
                     )
                     .await;
             }
@@ -827,6 +892,9 @@ impl LauncherCore {
                             let _ = fs::rename(sig_tmp, sig_cache);
                         }
                     } else {
+                        // Safe: official/fallback URLs have require_signature=true and fail above
+                        // before reaching cache write. Removing stale .sig here prevents offline
+                        // fallback failures after switching from official to unsigned custom feeds.
                         let _ = fs::remove_file(sig_cache);
                     }
                     Ok((reg, "remote".to_string(), verified))
@@ -1473,6 +1541,11 @@ impl LauncherCore {
         app_name: Option<&str>,
         remove_user_data: bool,
     ) -> Result<()> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
         let mut state = self.load_state()?;
         if let Some(installed) = state.apps.get(app_id) {
             if let Some(pid) = installed.pid {
@@ -1738,15 +1811,104 @@ fn extract_artifact(archive: &Path, dest: &Path, kind: &ArtifactType, entry: &st
         ArtifactType::Zip => {
             let file = File::open(archive)?;
             let mut zip = zip::ZipArchive::new(file)?;
-            zip.extract(dest)?;
+            if zip.len() > MAX_EXTRACT_ENTRIES {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "zip exceeds {MAX_EXTRACT_ENTRIES} entries"
+                )));
+            }
+            let mut total_written = 0u64;
+            for i in 0..zip.len() {
+                let mut zf = zip.by_index(i)?;
+                let Some(rel) = zf.enclosed_name().map(PathBuf::from) else {
+                    return Err(ArtelError::InvalidRegistry(
+                        "zip contains unsafe path entry".to_string(),
+                    ));
+                };
+                if let Some(mode) = zf.unix_mode() {
+                    if (mode & 0o170000) == 0o120000 {
+                        return Err(ArtelError::InvalidRegistry(
+                            "zip contains forbidden symlink entry".to_string(),
+                        ));
+                    }
+                }
+                let out_path = dest.join(rel);
+                if zf.is_dir() {
+                    fs::create_dir_all(&out_path)?;
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let remaining = MAX_EXTRACT_BYTES.saturating_sub(total_written);
+                    let mut out_file = File::create(&out_path)?;
+                    let copied = {
+                        use std::io::Read;
+                        io::copy(&mut (&mut zf).take(remaining.saturating_add(1)), &mut out_file)?
+                    };
+                    total_written = total_written.saturating_add(copied);
+                    if total_written > MAX_EXTRACT_BYTES {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(ArtelError::InvalidRegistry(
+                            "zip exceeds max uncompressed size".to_string(),
+                        ));
+                    }
+                    #[cfg(unix)]
+                    if let Some(mode) = zf.unix_mode() {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+                    }
+                }
+            }
         }
         ArtifactType::TarGz => {
             let file = File::open(archive)?;
             let gz = flate2::read::GzDecoder::new(file);
             let mut tar = tar::Archive::new(gz);
-            tar.unpack(dest)?;
+            let mut count = 0usize;
+            let mut total_written = 0u64;
+            for item in tar.entries()? {
+                count += 1;
+                if count > MAX_EXTRACT_ENTRIES {
+                    return Err(ArtelError::InvalidRegistry(format!(
+                        "tar exceeds {MAX_EXTRACT_ENTRIES} entries"
+                    )));
+                }
+                let mut e = item?;
+                let et = e.header().entry_type();
+                if et.is_symlink() || et.is_hard_link() || et.is_block_special() || et.is_character_special() || et.is_fifo() {
+                    return Err(ArtelError::InvalidRegistry(
+                        "tar contains forbidden link/special entry".to_string(),
+                    ));
+                }
+                total_written = total_written.saturating_add(e.header().size()?);
+                if total_written > MAX_EXTRACT_BYTES {
+                    return Err(ArtelError::InvalidRegistry(
+                        "tar exceeds max uncompressed size".to_string(),
+                    ));
+                }
+                let path = e.path()?;
+                if path.is_absolute()
+                    || path.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(ArtelError::InvalidRegistry(
+                        "tar contains unsafe path entry".to_string(),
+                    ));
+                }
+                e.unpack_in(dest)?;
+            }
         }
         ArtifactType::Binary | ArtifactType::Jar => {
+            if !is_safe_rel_path(entry) {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "unsafe entry '{entry}'"
+                )));
+            }
             let target = dest.join(entry);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
@@ -1762,14 +1924,21 @@ fn copy_preserved_files(from: &Path, to: &Path, files: &[String]) -> Result<()> 
         return Ok(());
     }
     for rel in files {
-        let src = from.join(rel);
-        let dst = to.join(rel);
-        if src.exists() {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(src, dst)?;
+        if !is_safe_rel_path(rel) {
+            continue;
         }
+        let src = from.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let dst = to.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
     }
     Ok(())
 }
