@@ -410,6 +410,9 @@ pub fn legacy_data_dir() -> PathBuf {
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("ARTEL_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Artel")
@@ -417,6 +420,9 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 pub fn default_apps_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("ARTEL_APPS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Artel")
@@ -639,7 +645,7 @@ impl LauncherCore {
         let http = reqwest::Client::builder()
             .user_agent("artel-launcher/0.1.0")
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
+            .read_timeout(Duration::from_secs(180))
             .build()
             .unwrap_or_default();
         Self {
@@ -1202,14 +1208,17 @@ impl LauncherCore {
             });
         }
 
-        const MIRROR_CONCURRENCY: usize = 3;
+        const MIRROR_CONCURRENCY: usize = 2;
         let sem = Arc::new(tokio::sync::Semaphore::new(MIRROR_CONCURRENCY));
         let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64, u64)>();
         let existing_hashes_arc = Arc::new(existing_hashes);
         let completed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_expected_bytes: u64 = jobs.iter().map(|j| j.art.size).sum();
+        let job_bytes = Arc::new(std::sync::Mutex::new(vec![0u64; jobs.len()]));
         let mut join_set = tokio::task::JoinSet::new();
 
-        for job in jobs {
+        for (slot_idx, job) in jobs.into_iter().enumerate() {
             let core_clone = LauncherCore {
                 data_dir: self.data_dir.clone(),
                 apps_dir_override: self.apps_dir_override.clone(),
@@ -1219,6 +1228,8 @@ impl LauncherCore {
             let prog_tx = prog_tx.clone();
             let existing_hashes = existing_hashes_arc.clone();
             let completed_count = completed_count.clone();
+            let active_count = active_count.clone();
+            let job_bytes = job_bytes.clone();
             let cancel = cancel.clone();
             let dest_dir = dest_dir.to_path_buf();
             let local_staging = local_staging.clone();
@@ -1237,6 +1248,7 @@ impl LauncherCore {
                 if let Err(err) = check_cancel(&cancel) {
                     return (job.app_idx, job.ver_idx, job.art_idx, job.app_id, job.ver_str, Err(err));
                 }
+                active_count.fetch_add(1, Ordering::Relaxed);
 
                 let filename =
                     artifact_filename(&job.art.url, &job.app_id, &job.ver_str, &job.art.kind);
@@ -1305,19 +1317,29 @@ impl LauncherCore {
                     let (size_now, sha256) = if let Some(ok) = existing_verified {
                         ok
                     } else {
-                        let label = format!(
-                            "[{}/{}] {} {}",
-                            job.idx, total_count, job.app_id, job.ver_str
-                        );
                         let ptx = prog_tx.clone();
+                        let jb = job_bytes.clone();
+                        let cc = completed_count.clone();
+                        let ac = active_count.clone();
                         let dl_res = core_clone
                             .download_file_cancellable(
                                 &job.art.url,
                                 &stage_path,
                                 job.art.size,
                                 cancel.as_deref(),
-                                &mut |done, total| {
-                                    let _ = ptx.send((label.clone(), done, total));
+                                &mut |done, _total| {
+                                    let sum = if let Ok(mut v) = jb.lock() {
+                                        if slot_idx < v.len() {
+                                            v[slot_idx] = done;
+                                        }
+                                        v.iter().sum::<u64>()
+                                    } else {
+                                        done
+                                    };
+                                    let d = cc.load(Ordering::Relaxed);
+                                    let a = ac.load(Ordering::Relaxed);
+                                    let agg_label = format!("{d}/{total_count} done · {a} active");
+                                    let _ = ptx.send((agg_label, sum, total_expected_bytes));
                                 },
                             )
                             .await;
@@ -1349,7 +1371,6 @@ impl LauncherCore {
                             }
                         }
 
-                        let _ = prog_tx.send((format!("Copying {label}"), sz, sz));
                         if let Some(parent) = final_path.parent() {
                             fs::create_dir_all(parent)?;
                         }
@@ -1392,10 +1413,19 @@ impl LauncherCore {
                     };
 
                     let done_n = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    let sum = if let Ok(mut v) = job_bytes.lock() {
+                        if slot_idx < v.len() {
+                            v[slot_idx] = size_now;
+                        }
+                        v.iter().sum::<u64>()
+                    } else {
+                        size_now
+                    };
+                    let act = active_count.load(Ordering::Relaxed).saturating_sub(1);
                     let _ = prog_tx.send((
-                        format!("{done_n}/{total_count} done · {} {}", job.app_id, job.ver_str),
-                        done_n as u64,
-                        total_count as u64,
+                        format!("{done_n}/{total_count} done · {act} active"),
+                        sum,
+                        total_expected_bytes,
                     ));
 
                     Ok(Artifact {
@@ -1410,6 +1440,7 @@ impl LauncherCore {
                 }
                 .await;
 
+                active_count.fetch_sub(1, Ordering::Relaxed);
                 (job.app_idx, job.ver_idx, job.art_idx, job.app_id, job.ver_str, res)
             });
         }
@@ -1793,6 +1824,10 @@ impl LauncherCore {
         if let Err(err) = extract_artifact(&archive_path, &stage_dir, &artifact.kind, &artifact.entry) {
             let _ = fs::remove_dir_all(&stage_dir);
             let _ = fs::remove_file(&archive_path);
+            let app_root = self.apps_dir().join(&app.id);
+            if app_root.exists() && fs::read_dir(&app_root).is_ok_and(|mut it| it.next().is_none()) {
+                let _ = fs::remove_dir(&app_root);
+            }
             return Err(err);
         }
         let _ = fs::remove_file(&archive_path);
@@ -2204,7 +2239,7 @@ impl LauncherCore {
     where
         F: FnMut(u64, u64) + Send,
     {
-        const MAX_ATTEMPTS: usize = 3;
+        const MAX_ATTEMPTS: usize = 4;
         let mut last_err = None;
         for attempt in 1..=MAX_ATTEMPTS {
             match self
@@ -2212,11 +2247,14 @@ impl LauncherCore {
                 .await
             {
                 Ok(()) => return Ok(()),
-                Err(ArtelError::Cancelled) => return Err(ArtelError::Cancelled),
+                Err(ArtelError::Cancelled) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(ArtelError::Cancelled);
+                }
                 Err(err @ ArtelError::Http(_)) | Err(err @ ArtelError::Io(_))
                     if is_http_url(url) && attempt < MAX_ATTEMPTS =>
                 {
-                    let _ = fs::remove_file(dest);
+                    // Keep partial file on disk so next attempt can resume via HTTP Range.
                     last_err = Some(err);
                     let delay_ms = 1000u64 << (attempt - 1);
                     let mut waited = 0u64;
@@ -2225,6 +2263,7 @@ impl LauncherCore {
                         tokio::time::sleep(Duration::from_millis(step)).await;
                         waited += step;
                         if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            let _ = fs::remove_file(dest);
                             return Err(ArtelError::Cancelled);
                         }
                     }
@@ -2235,6 +2274,7 @@ impl LauncherCore {
                 }
             }
         }
+        let _ = fs::remove_file(dest);
         Err(last_err.unwrap_or_else(|| ArtelError::Io(io::Error::other("download failed"))))
     }
 
@@ -2261,12 +2301,37 @@ impl LauncherCore {
             return Ok(());
         }
         use tokio::io::AsyncWriteExt;
-        let mut resp = self.http.get(url).send().await?.error_for_status()?;
-        let total = resp.content_length().unwrap_or(fallback_total);
-        let mut downloaded: u64 = 0;
-        let mut last_reported: u64 = 0;
-        on_progress(0, total);
-        let mut file = tokio::fs::File::create(dest).await?;
+        let existing_len = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let mut req = self.http.get(url);
+        if existing_len > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        }
+        let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+            on_progress(existing_len, existing_len);
+            return Ok(());
+        }
+        let mut resp = resp.error_for_status()?;
+        let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+        let start_offset = if is_partial { existing_len } else { 0 };
+        let total = if is_partial {
+            resp.content_length()
+                .map(|rem| rem + start_offset)
+                .unwrap_or(fallback_total)
+        } else {
+            resp.content_length().unwrap_or(fallback_total)
+        };
+        let mut downloaded: u64 = start_offset;
+        let mut last_reported: u64 = start_offset;
+        on_progress(downloaded, total);
+        let mut file = if is_partial {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(dest)
+                .await?
+        } else {
+            tokio::fs::File::create(dest).await?
+        };
         while let Some(chunk) = resp.chunk().await? {
             if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 drop(file);
@@ -2351,6 +2416,11 @@ fn extract_artifact(archive: &Path, dest: &Path, kind: &ArtifactType, entry: &st
                         "zip contains unsafe path entry".to_string(),
                     ));
                 };
+                if zf.name().contains(':') {
+                    return Err(ArtelError::InvalidRegistry(
+                        "zip contains forbidden ':' stream entry".to_string(),
+                    ));
+                }
                 if let Some(mode) = zf.unix_mode() {
                     if (mode & 0o170000) == 0o120000 {
                         return Err(ArtelError::InvalidRegistry(
@@ -2366,6 +2436,7 @@ fn extract_artifact(archive: &Path, dest: &Path, kind: &ArtifactType, entry: &st
                         fs::create_dir_all(parent)?;
                     }
                     let remaining = MAX_EXTRACT_BYTES.saturating_sub(total_written);
+                    let compressed = zf.compressed_size();
                     let mut out_file = File::create(&out_path)?;
                     let copied = {
                         use std::io::Read;
@@ -2376,6 +2447,12 @@ fn extract_artifact(archive: &Path, dest: &Path, kind: &ArtifactType, entry: &st
                         let _ = fs::remove_file(&out_path);
                         return Err(ArtelError::InvalidRegistry(
                             "zip exceeds max uncompressed size".to_string(),
+                        ));
+                    }
+                    if copied > 10 * 1024 * 1024 && compressed > 0 && copied / compressed > 100 {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(ArtelError::InvalidRegistry(
+                            "zip entry exceeds max compression ratio".to_string(),
                         ));
                     }
                     #[cfg(unix)]
@@ -2413,7 +2490,8 @@ fn extract_artifact(archive: &Path, dest: &Path, kind: &ArtifactType, entry: &st
                     ));
                 }
                 let path = e.path()?;
-                if path.is_absolute()
+                if path.to_string_lossy().contains(':')
+                    || path.is_absolute()
                     || path.components().any(|c| {
                         matches!(
                             c,

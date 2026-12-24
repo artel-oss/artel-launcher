@@ -352,13 +352,33 @@ async fn install_launcher_update(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+    let Some(update) = updater.check().await.map_err(|e| {
+        app_state
+            .core
+            .log_event("ERROR", &format!("install_launcher_update check failed: {e}"));
+        e.to_string()
+    })? else {
+        app_state
+            .core
+            .log_event("INFO", "install_launcher_update: already up to date");
         return Ok(false);
     };
+    app_state.core.log_event(
+        "INFO",
+        &format!("install_launcher_update: downloading v{}", update.version),
+    );
     update
         .download_and_install(|_, _| {}, || {})
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            app_state
+                .core
+                .log_event("ERROR", &format!("install_launcher_update failed: {e}"));
+            e.to_string()
+        })?;
+    app_state
+        .core
+        .log_event("INFO", "install_launcher_update: restarting");
     handle.restart();
 }
 
@@ -560,10 +580,18 @@ async fn export_mirror(
             app_state.core.log_event(
                 "INFO",
                 &format!(
-                    "export_mirror done: {} apps, {} artifacts -> {}",
-                    rep.apps_exported, rep.artifacts_exported, rep.manifest_path
+                    "export_mirror done: {} apps, {} artifacts, {} failed -> {}",
+                    rep.apps_exported,
+                    rep.artifacts_exported,
+                    rep.failed.len(),
+                    rep.manifest_path
                 ),
             );
+            for item in &rep.failed {
+                app_state
+                    .core
+                    .log_event("WARN", &format!("export_mirror skipped: {item}"));
+            }
             Ok(rep)
         }
         Err(e) => {
@@ -894,7 +922,17 @@ fn set_autostart(handle: AppHandle, enabled: bool) -> Result<bool, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    artel_core::migrate_legacy_data_dir();
+    let isolated_env = std::env::var_os("ARTEL_DATA_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ARTEL_APPS_DIR").is_some_and(|v| !v.is_empty());
+    if !isolated_env {
+        artel_core::migrate_legacy_data_dir();
+    } else if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none_or(|v| v.is_empty()) {
+        if let Some(d) = std::env::var_os("ARTEL_DATA_DIR").filter(|v| !v.is_empty()) {
+            let wv_dir = PathBuf::from(d).join("webview2");
+            let _ = std::fs::create_dir_all(&wv_dir);
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", wv_dir);
+        }
+    }
     let state = AppState {
         core: LauncherCore::new_with_apps_dir(default_data_dir(), default_apps_dir()),
         mirror_running: Arc::new(AtomicBool::new(false)),
@@ -903,8 +941,11 @@ pub fn run() {
     };
     state.core.log_event("INFO", "Artel Launcher starting");
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let allow_multi = std::env::var("ARTEL_ALLOW_MULTI_INSTANCE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut builder = tauri::Builder::default();
+    if !allow_multi {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.unminimize();
@@ -912,7 +953,9 @@ pub fn run() {
                 let _ = w.set_focus();
                 let _ = w.set_always_on_top(false);
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
