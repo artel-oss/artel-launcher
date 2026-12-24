@@ -1029,6 +1029,11 @@ function openDetails(app, inst, activeTab = "overview") {
   const hasUpdate = inst && latest && inst.current_version !== latest.version;
   const repoUrl = `https://github.com/${app.repo}`;
   const releasesUrl = `${repoUrl}/releases`;
+  const screenshots = Array.isArray(app.screenshots)
+    ? app.screenshots.filter((s) => s?.url && /^https:\/\//i.test(s.url))
+    : [];
+  const features = Array.isArray(app.features) ? app.features.filter((f) => f?.title) : [];
+  let galleryIdx = 0;
   let selectedVer = latest?.version || "";
   let manageBusy = false;
 
@@ -1052,6 +1057,7 @@ function openDetails(app, inst, activeTab = "overview") {
       </div>
       <div class="modal-tabs">
         <button class="tab ${activeTab === "overview" ? "active" : ""}" data-mtab="overview">Overview</button>
+        ${screenshots.length ? `<button class="tab ${activeTab === "gallery" ? "active" : ""}" data-mtab="gallery">Gallery</button>` : ""}
         <button class="tab ${activeTab === "notes" ? "active" : ""}" data-mtab="notes">Release notes</button>
         ${inst ? `<button class="tab ${activeTab === "manage" ? "active" : ""}" data-mtab="manage">Manage</button>` : ""}
       </div>
@@ -1136,11 +1142,31 @@ function openDetails(app, inst, activeTab = "overview") {
 
     const body = modalEl.querySelector("#modalBody");
     if (activeTab === "overview") {
+      const aboutHtml = app.description
+        ? `<div class="card-sub" style="margin-bottom:14px">${renderMarkdown(app.description)}</div>`
+        : `<p class="card-sub" style="margin-bottom:14px">${escapeHtml(app.tagline || "")}</p>`;
+      const featuresHtml = features.length
+        ? `
+          <h3 class="section-title" style="margin-top:16px">Features</h3>
+          <div class="features-list">
+            ${features
+              .map(
+                (f, i) => `
+                  <div class="feature-card">
+                    <div class="feature-title"><span class="feature-num">${String(i + 1).padStart(2, "0")}</span>${escapeHtml(f.title)}</div>
+                    ${f.description ? `<p class="feature-desc">${escapeHtml(f.description)}</p>` : ""}
+                  </div>
+                `
+              )
+              .join("")}
+          </div>
+        `
+        : "";
       body.innerHTML = `
         <div class="overview-grid">
           <div>
             <h3 class="section-title">About this app</h3>
-            <p class="card-sub" style="margin-bottom:14px">${escapeHtml(app.tagline)}</p>
+            ${aboutHtml}
             <h3 class="section-title">What's new in ${escapeHtml(selected?.version || "-")}</h3>
             <p class="notes-date">${selected?.released_at ? `Released ${escapeHtml(formatDate(selected.released_at))}` : ""}</p>
             <div class="notes-box">${renderMarkdown(selected?.notes || "No notes published with this release.")}</div>
@@ -1165,6 +1191,7 @@ function openDetails(app, inst, activeTab = "overview") {
             </div>
           </div>
         </div>
+        ${featuresHtml}
       `;
       const verSelect = body.querySelector("#verSelect");
       if (verSelect) {
@@ -1173,6 +1200,42 @@ function openDetails(app, inst, activeTab = "overview") {
           draw();
         };
       }
+    } else if (activeTab === "gallery" && screenshots.length) {
+      const currentShot = screenshots[galleryIdx] || screenshots[0];
+      body.innerHTML = `
+        <div class="gallery-layout">
+          <div class="gallery-main">
+            <img id="galleryMainImg" src="${escapeHtml(currentShot.url)}" alt="${escapeHtml(currentShot.caption || app.name)}" />
+            ${currentShot.caption ? `<div class="gallery-caption">${escapeHtml(currentShot.caption)}</div>` : ""}
+          </div>
+          <div class="gallery-thumbs">
+            ${screenshots
+              .map(
+                (s, i) => `
+                  <button class="gallery-thumb ${i === galleryIdx ? "active" : ""}" data-gidx="${i}" title="${escapeHtml(s.caption || "")}">
+                    <img src="${escapeHtml(s.url)}" alt="" />
+                  </button>
+                `
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+      body.querySelectorAll("[data-gidx]").forEach((btn) => {
+        btn.onclick = () => {
+          galleryIdx = Number(btn.dataset.gidx) || 0;
+          draw();
+        };
+      });
+      body.querySelectorAll(".gallery-layout img").forEach((img) => {
+        img.addEventListener(
+          "error",
+          () => {
+            img.style.display = "none";
+          },
+          { once: true }
+        );
+      });
     } else if (activeTab === "notes") {
       body.innerHTML = `
         <div class="release-feed">

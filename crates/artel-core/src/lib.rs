@@ -59,10 +59,30 @@ pub struct Registry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureItem {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotItem {
+    pub url: String,
+    #[serde(default)]
+    pub caption: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub tagline: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub features: Vec<FeatureItem>,
+    #[serde(default)]
+    pub screenshots: Vec<ScreenshotItem>,
     pub repo: String,
     pub runtime: RuntimeKind,
     #[serde(default)]
@@ -230,6 +250,14 @@ pub fn validate_app_entry_with_mirror(app: &AppEntry, mirror_dir: Option<&Path>)
             return Err(ArtelError::InvalidRegistry(format!(
                 "unsafe icon '{icon}' in '{}'",
                 app.id
+            )));
+        }
+    }
+    for sc in &app.screenshots {
+        if !sc.url.starts_with("https://") || sc.url.chars().any(|c| c.is_control()) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe screenshot url '{}' in '{}'",
+                sc.url, app.id
             )));
         }
     }
@@ -1198,6 +1226,9 @@ impl LauncherCore {
                 id: app.id.clone(),
                 name: app.name.clone(),
                 tagline: app.tagline.clone(),
+                description: app.description.clone(),
+                features: app.features.clone(),
+                screenshots: app.screenshots.clone(),
                 repo: app.repo.clone(),
                 runtime: app.runtime.clone(),
                 preserve_files: app.preserve_files.clone(),
