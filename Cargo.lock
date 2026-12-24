@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "artel-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "dirs 5.0.1",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "artel-launcher"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "artel-core",
  "serde",

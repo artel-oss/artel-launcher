@@ -10,7 +10,7 @@
     <header class="topbar">
       <div class="brand">ARTEL <span>OSS</span> <small id="launcherVersionBadge" class="version-badge"></small></div>
       <div class="search-wrap">
-        <input id="search" type="search" placeholder="Search apps..." />
+        <input id="search" type="search" placeholder="Search apps..." aria-label="Search apps" />
       </div>
       <div class="topbar-actions">
         <button id="launcherUpdateBtn" class="btn btn-primary" hidden>Update launcher</button>
@@ -26,7 +26,7 @@
           <button class="tab" data-tab="installed">Installed</button>
           <button id="updateAllBtn" class="btn btn-primary btn-sm" hidden>Update all</button>
         </div>
-        <div id="statusBar" class="status-text">Loading registry...</div>
+        <div id="statusBar" class="status-text" role="status" aria-live="polite">Loading registry...</div>
       </div>
 
       <section id="grid" class="grid"></section>
