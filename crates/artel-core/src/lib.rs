@@ -323,20 +323,119 @@ pub fn default_data_dir() -> PathBuf {
         .join("Launcher")
 }
 
-/// One-time migration from legacy `ArtelLauncher/` to `Artel/Launcher/`.
-/// Safe and idempotent: does nothing if the new directory already exists.
-pub fn migrate_legacy_data_dir() {
-    let old_dir = legacy_data_dir();
-    let new_dir = default_data_dir();
-    if new_dir.exists() || !old_dir.exists() {
-        return;
+pub fn default_apps_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Artel")
+        .join("Apps")
+}
+
+fn state_has_apps(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LauncherState>(&s).ok())
+        .is_some_and(|st| !st.apps.is_empty())
+}
+
+fn move_entry_best_effort(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
     }
-    if let Some(parent) = new_dir.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if src.is_file() {
+        fs::copy(src, dst)?;
+        let _ = fs::remove_file(src);
+        Ok(())
+    } else {
+        copy_dir_all_recursive(src, dst)?;
+        let _ = fs::remove_dir_all(src);
+        Ok(())
+    }
+}
+
+fn copy_dir_all_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all_recursive(&entry.path(), &dst_path)?;
+        } else if !dst_path.exists() {
+            fs::copy(entry.path(), dst_path)?;
         }
     }
-    let _ = fs::rename(&old_dir, &new_dir);
+    Ok(())
+}
+
+/// Safe, idempotent item-by-item merge migration:
+/// - `legacy_dir/*` -> `new_data_dir/*` (even if `new_data_dir` already exists!)
+/// - `legacy_dir/apps/*` and `new_data_dir/apps/*` -> `new_apps_dir/*`
+pub fn migrate_dirs(legacy_dir: &Path, new_data_dir: &Path, new_apps_dir: &Path) {
+    let _ = fs::create_dir_all(new_data_dir);
+    let _ = fs::create_dir_all(new_apps_dir);
+
+    // 1. Migrate launcher files from legacy `ArtelLauncher/` -> `Artel/Launcher/`
+    if legacy_dir.exists() {
+        for name in [
+            "config.json",
+            "registry.cache.json",
+            "registry.cache.json.sig",
+        ] {
+            let src = legacy_dir.join(name);
+            let dst = new_data_dir.join(name);
+            if src.exists() && !dst.exists() {
+                let _ = move_entry_best_effort(&src, &dst);
+            }
+        }
+
+        let old_state = legacy_dir.join("state.json");
+        let new_state = new_data_dir.join("state.json");
+        if old_state.exists() && (!new_state.exists() || (!state_has_apps(&new_state) && state_has_apps(&old_state))) {
+            if new_state.exists() {
+                let _ = fs::remove_file(&new_state);
+            }
+            let _ = move_entry_best_effort(&old_state, &new_state);
+        }
+
+        for dir_name in ["logs", "staging"] {
+            let src = legacy_dir.join(dir_name);
+            let dst = new_data_dir.join(dir_name);
+            if src.exists() && !dst.exists() {
+                let _ = move_entry_best_effort(&src, &dst);
+            }
+        }
+    }
+
+    // 2. Migrate installed apps from both `ArtelLauncher/apps/*` and `Artel/Launcher/apps/*` -> `Artel/Apps/*`
+    for old_apps in [legacy_dir.join("apps"), new_data_dir.join("apps")] {
+        if !old_apps.exists() || old_apps == new_apps_dir {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&old_apps) {
+            for entry in entries.flatten() {
+                let dst = new_apps_dir.join(entry.file_name());
+                if !dst.exists() {
+                    let _ = move_entry_best_effort(&entry.path(), &dst);
+                }
+            }
+        }
+        if fs::read_dir(&old_apps).is_ok_and(|mut it| it.next().is_none()) {
+            let _ = fs::remove_dir(&old_apps);
+        }
+    }
+
+    // 3. Remove legacy root if completely drained
+    if legacy_dir.exists() && fs::read_dir(legacy_dir).is_ok_and(|mut it| it.next().is_none()) {
+        let _ = fs::remove_dir(legacy_dir);
+    }
+}
+
+/// Runs startup migration across `ArtelLauncher/` -> `Artel/Launcher/` and `apps/` -> `Artel/Apps/`.
+pub fn migrate_legacy_data_dir() {
+    migrate_dirs(&legacy_data_dir(), &default_data_dir(), &default_apps_dir());
 }
 
 /// Standard §6 ECOSYSTEM_RULES OS directories for a child application's user data/logs/cache.
@@ -422,6 +521,7 @@ pub fn select_artifact<'a>(app_id: &str, version: &'a VersionEntry) -> Result<&'
 
 pub struct LauncherCore {
     pub data_dir: PathBuf,
+    apps_dir_override: Option<PathBuf>,
     http: reqwest::Client,
 }
 
@@ -431,7 +531,17 @@ impl LauncherCore {
             .user_agent("artel-launcher/0.1.0")
             .build()
             .unwrap_or_default();
-        Self { data_dir, http }
+        Self {
+            data_dir,
+            apps_dir_override: None,
+            http,
+        }
+    }
+
+    pub fn new_with_apps_dir(data_dir: PathBuf, apps_dir: PathBuf) -> Self {
+        let mut core = Self::new(data_dir);
+        core.apps_dir_override = Some(apps_dir);
+        core
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -464,7 +574,9 @@ impl LauncherCore {
     }
 
     pub fn apps_dir(&self) -> PathBuf {
-        self.data_dir.join("apps")
+        self.apps_dir_override
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("apps"))
     }
 
     pub fn version_dir(&self, app_id: &str, version: &str) -> PathBuf {
