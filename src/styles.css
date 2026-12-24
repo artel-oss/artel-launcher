@@ -153,6 +153,7 @@ body {
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .card .actions { margin-top: auto; }
+.card .actions:has(> .btn:nth-child(4)) .btn { flex: 1 1 calc(50% - 4px); }
 .btn {
   padding: 8px 12px;
   border-radius: 6px;
@@ -267,8 +268,6 @@ body {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 12px 14px;
-  max-height: 290px;
-  overflow-y: auto;
   font-size: 13px;
   line-height: 1.5;
 }
@@ -315,10 +314,13 @@ body {
 .btn-link { text-decoration: none; display: inline-flex; align-items: center; }
 
 .features-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
   margin-top: 8px;
+}
+@media (max-width: 680px) {
+  .features-list { grid-template-columns: 1fr; }
 }
 .feature-card {
   background: var(--bg);
