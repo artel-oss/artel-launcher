@@ -5,6 +5,8 @@ const I18N = {
     refresh: "Refresh",
     allApps: "All apps",
     installed: "Installed",
+    installedVer: "Installed",
+    updateTo: "Update",
     install: "Install",
     installing: "Installing...",
     updating: "Updating...",
@@ -45,6 +47,11 @@ const I18N = {
     clearStagingCache: "Clear staging cache",
     installedAppsTotal: "Installed apps total",
     stagingCache: "Staging cache",
+    appsDirLabel: "Apps dir",
+    configFileLabel: "Config file",
+    registryCacheLabel: "Registry cache",
+    spaceUsedByApps: "Space used by apps",
+    noInstalledOnDisk: "No installed apps on disk yet.",
     launcherVersion: "Launcher version",
     platformLabel: "Platform",
     updateEndpoint: "Update endpoint",
@@ -67,6 +74,8 @@ const I18N = {
     refresh: "Обновить",
     allApps: "Все приложения",
     installed: "Установленные",
+    installedVer: "Установлено",
+    updateTo: "Обновить",
     install: "Установить",
     installing: "Установка...",
     updating: "Обновление...",
@@ -107,6 +116,11 @@ const I18N = {
     clearStagingCache: "Очистить кэш загрузок",
     installedAppsTotal: "Всего занято приложениями",
     stagingCache: "Кэш загрузок (staging)",
+    appsDirLabel: "Папка приложений",
+    configFileLabel: "Файл настроек",
+    registryCacheLabel: "Кэш реестра",
+    spaceUsedByApps: "Занято приложениями",
+    noInstalledOnDisk: "На диске пока нет установленных приложений.",
     launcherVersion: "Версия лаунчера",
     platformLabel: "Платформа",
     updateEndpoint: "Источник обновлений",
@@ -549,7 +563,7 @@ async function openSettings(activeTab = "sources") {
               `<div class="kv-row"><span class="kv-key">${escapeHtml(a.id)} (${a.versions} ver)</span><span class="kv-val">${formatBytes(a.size_bytes)}</span></div>`
           )
           .join("")
-      : `<div class="hint">No installed apps on disk yet.</div>`;
+      : `<div class="hint">${escapeHtml(t("noInstalledOnDisk"))}</div>`;
 
     body.innerHTML = `
       <div class="kv-table">
@@ -564,11 +578,11 @@ async function openSettings(activeTab = "sources") {
       </div>
       <div id="storageStatus" class="hint"></div>
       <div class="kv-table">
-        <div class="kv-row"><span class="kv-key">Apps dir</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.apps_dir || "-")}</span></div>
-        <div class="kv-row"><span class="kv-key">Config file</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.config_path || "-")}</span></div>
-        <div class="kv-row"><span class="kv-key">Registry cache</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.cache_path || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("appsDirLabel"))}</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.apps_dir || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("configFileLabel"))}</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.config_path || "-")}</span></div>
+        <div class="kv-row"><span class="kv-key">${escapeHtml(t("registryCacheLabel"))}</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(storage?.cache_path || "-")}</span></div>
       </div>
-      <h3 class="section-title" style="margin:0">Space used by apps</h3>
+      <h3 class="section-title" style="margin:0">${escapeHtml(t("spaceUsedByApps"))}</h3>
       <div class="kv-table">${appsRows}</div>
     `;
 
@@ -902,7 +916,7 @@ function render() {
         <button class="btn btn-sm" data-menu="${escapeHtml(app.id)}" title="Details" aria-label="Details for ${escapeHtml(app.name)}">...</button>
       </div>
       <div class="meta">
-        <span>${inst ? `${escapeHtml(t("installed"))}: ${escapeHtml(inst.current_version)}` : `${escapeHtml(t("available"))}: ${escapeHtml(latest?.version || "-")}`}${size ? ` · ${size}` : ""}</span>
+        <span>${inst ? `${escapeHtml(t("installedVer"))}: ${escapeHtml(inst.current_version)}` : `${escapeHtml(t("available"))}: ${escapeHtml(latest?.version || "-")}`}${size ? ` · ${size}` : ""}</span>
         <span>${isRunning ? `<span class="badge-run">${escapeHtml(t("running"))}</span>` : escapeHtml(app.runtime)}</span>
       </div>
       <div class="progress-wrap" data-progress="${escapeHtml(app.id)}" ${downloadProgress.has(app.id) ? "" : "hidden"}>
@@ -974,7 +988,7 @@ function render() {
         actions.appendChild(openBtn);
       }
       if (hasUpdate) {
-        const updBtn = button(isBusy ? t("updating") : `Update ${latest.version}`, "btn", async () => {
+        const updBtn = button(isBusy ? t("updating") : `${t("updateTo")} ${latest.version}`, "btn", async () => {
           await performInstall(app, latest.version, updBtn);
         });
         updBtn.disabled = isBusy;
