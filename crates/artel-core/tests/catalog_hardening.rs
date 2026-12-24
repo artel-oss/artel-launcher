@@ -1,6 +1,6 @@
 use artel_core::{
-    validate_registry, AppEntry, Artifact, ArtifactType, LauncherCore, Registry, RuntimeKind,
-    VersionEntry, MAX_REGISTRY_BYTES,
+    app_user_data_dirs, is_safe_version, validate_app_entry, validate_registry, AppEntry, Artifact,
+    ArtifactType, LauncherCore, Registry, RuntimeKind, VersionEntry, MAX_REGISTRY_BYTES,
 };
 use std::fs;
 
@@ -74,4 +74,29 @@ fn rejects_oversized_registry_file() {
     let core = LauncherCore::new(root.clone());
     assert!(core.load_registry_file(&big).is_err());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn validates_version_urls_sha256_and_reserved_data_dirs() {
+    assert!(is_safe_version("1.2.3-beta.1+build.4"));
+    assert!(!is_safe_version(""));
+    assert!(!is_safe_version("1.0..2"));
+    assert!(!is_safe_version("1.0/2"));
+    assert!(!is_safe_version("1.0 2"));
+
+    let mut bad_health = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    bad_health.health_url = Some("file:///C:/Windows/win.ini".to_string());
+    assert!(validate_app_entry(&bad_health).is_err());
+
+    let mut bad_icon = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    bad_icon.icon = Some("http://insecure.example.com/icon.png".to_string());
+    assert!(validate_app_entry(&bad_icon).is_err());
+
+    let mut bad_sha = sample_app("ok-app", "1.0.0", "app.exe", vec![]);
+    bad_sha.versions[0].artifacts[0].sha256 = Some("not-hex".to_string());
+    assert!(validate_app_entry(&bad_sha).is_err());
+
+    assert!(app_user_data_dirs("launcher", "Artel Launcher").is_empty());
+    assert!(app_user_data_dirs("apps", "Artel Apps").is_empty());
+    assert!(app_user_data_dirs("artel", "Artel").is_empty());
 }
