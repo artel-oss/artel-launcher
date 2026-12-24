@@ -343,9 +343,15 @@ pub struct InstalledApp {
     pub installed_versions: Vec<String>,
     pub entry: String,
     #[serde(default)]
+    pub version_entries: BTreeMap<String, String>,
+    #[serde(default)]
     pub launch_args: String,
     #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub pid_start_time: Option<u64>,
+    #[serde(default)]
+    pub pid_exe: Option<String>,
 }
 
 pub fn legacy_data_dir() -> PathBuf {
@@ -441,8 +447,14 @@ pub fn migrate_dirs(legacy_dir: &Path, new_data_dir: &Path, new_apps_dir: &Path)
         for dir_name in ["logs", "staging"] {
             let src = legacy_dir.join(dir_name);
             let dst = new_data_dir.join(dir_name);
-            if src.exists() && !dst.exists() {
-                let _ = move_entry_best_effort(&src, &dst);
+            if src.exists() {
+                if !dst.exists() {
+                    let _ = move_entry_best_effort(&src, &dst);
+                } else if src.is_dir() && dst.is_dir() {
+                    if copy_dir_all_recursive(&src, &dst).is_ok() {
+                        let _ = fs::remove_dir_all(&src);
+                    }
+                }
             }
         }
     }
@@ -454,9 +466,14 @@ pub fn migrate_dirs(legacy_dir: &Path, new_data_dir: &Path, new_apps_dir: &Path)
         }
         if let Ok(entries) = fs::read_dir(&old_apps) {
             for entry in entries.flatten() {
+                let src = entry.path();
                 let dst = new_apps_dir.join(entry.file_name());
                 if !dst.exists() {
-                    let _ = move_entry_best_effort(&entry.path(), &dst);
+                    let _ = move_entry_best_effort(&src, &dst);
+                } else if src.is_dir() && dst.is_dir() {
+                    if copy_dir_all_recursive(&src, &dst).is_ok() {
+                        let _ = fs::remove_dir_all(&src);
+                    }
                 }
             }
         }
@@ -667,8 +684,26 @@ impl LauncherCore {
         if !path.exists() {
             return Ok(LauncherState::default());
         }
-        let raw = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let raw = fs::read_to_string(&path)?;
+        match serde_json::from_str(&raw) {
+            Ok(st) => Ok(st),
+            Err(err) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let backup = self.data_dir.join(format!("state.json.corrupt-{ts}"));
+                let _ = fs::rename(&path, &backup);
+                self.log_event(
+                    "ERROR",
+                    &format!(
+                        "Corrupt state.json quarantined to {}: {err}",
+                        backup.display()
+                    ),
+                );
+                Ok(LauncherState::default())
+            }
+        }
     }
 
     pub fn save_state(&self, state: &LauncherState) -> Result<()> {
@@ -915,8 +950,14 @@ impl LauncherCore {
                 }
             }
         } else {
-            let clean = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
-            let raw_path = PathBuf::from(clean);
+            let raw_path = if trimmed.starts_with("file://") {
+                reqwest::Url::parse(trimmed)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .unwrap_or_else(|| PathBuf::from(trimmed.strip_prefix("file:///").unwrap_or(trimmed)))
+            } else {
+                PathBuf::from(trimmed)
+            };
             let (base_dir, reg_path) = if raw_path.is_dir() {
                 (raw_path.clone(), raw_path.join("registry.json"))
             } else {
@@ -1105,7 +1146,7 @@ impl LauncherCore {
                         if let Some(parent) = final_path.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        let tmp_dest = final_path.with_extension("tmp");
+                        let tmp_dest = PathBuf::from(format!("{}.tmp", final_path.display()));
                         let sp_copy = stage_path.clone();
                         let td_copy = tmp_dest.clone();
                         let cancel_copy = cancel.clone();
@@ -1121,9 +1162,25 @@ impl LauncherCore {
                             return Err(err);
                         }
                         if final_path.exists() {
-                            let _ = fs::remove_file(&final_path);
+                            let bak = PathBuf::from(format!("{}.bak", final_path.display()));
+                            let _ = fs::remove_file(&bak);
+                            if let Err(err) = fs::rename(&final_path, &bak) {
+                                let _ = fs::remove_file(&tmp_dest);
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(err.into());
+                            }
+                            if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                                let _ = fs::rename(&bak, &final_path);
+                                let _ = fs::remove_file(&tmp_dest);
+                                let _ = fs::remove_file(&stage_path);
+                                return Err(err.into());
+                            }
+                            let _ = fs::remove_file(&bak);
+                        } else if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err.into());
                         }
-                        fs::rename(&tmp_dest, &final_path)?;
                         let _ = fs::remove_file(&stage_path);
                         (sz, sha)
                     };
@@ -1285,12 +1342,28 @@ impl LauncherCore {
                         },
                     )
                     .await?;
-                    let tmp_dest = final_path.with_extension("tmp");
+                    let tmp_dest = PathBuf::from(format!("{}.tmp", final_path.display()));
                     fs::copy(&stage_path, &tmp_dest)?;
                     if final_path.exists() {
-                        let _ = fs::remove_file(&final_path);
+                        let bak = PathBuf::from(format!("{}.bak", final_path.display()));
+                        let _ = fs::remove_file(&bak);
+                        if let Err(err) = fs::rename(&final_path, &bak) {
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err.into());
+                        }
+                        if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                            let _ = fs::rename(&bak, &final_path);
+                            let _ = fs::remove_file(&tmp_dest);
+                            let _ = fs::remove_file(&stage_path);
+                            return Err(err.into());
+                        }
+                        let _ = fs::remove_file(&bak);
+                    } else if let Err(err) = fs::rename(&tmp_dest, &final_path) {
+                        let _ = fs::remove_file(&tmp_dest);
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(err.into());
                     }
-                    fs::rename(&tmp_dest, &final_path)?;
                     let _ = fs::remove_file(&stage_path);
                 }
                 let rel_url = match &version_dir_name {
@@ -1319,6 +1392,43 @@ impl LauncherCore {
         let target = Pid::from_u32(pid);
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), false);
         sys.process(target).is_some()
+    }
+
+    pub fn is_installed_app_running(installed: &InstalledApp) -> bool {
+        let Some(pid) = installed.pid else {
+            return false;
+        };
+        let mut sys = System::new();
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        let Some(proc_) = sys.process(target) else {
+            return false;
+        };
+        if let Some(expected_start) = installed.pid_start_time {
+            if proc_.start_time() != expected_start {
+                return false;
+            }
+        }
+        if let Some(expected_exe) = &installed.pid_exe {
+            let actual = proc_.name().to_string_lossy();
+            if !actual.eq_ignore_ascii_case(expected_exe) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn process_identity(pid: u32) -> (Option<u64>, Option<String>) {
+        let mut sys = System::new();
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
+        match sys.process(target) {
+            Some(p) => (
+                Some(p.start_time()),
+                Some(p.name().to_string_lossy().to_string()),
+            ),
+            None => (None, None),
+        }
     }
 
     /// Side-by-side install: downloads to staging, verifies SHA-256, extracts to
@@ -1389,18 +1499,53 @@ impl LauncherCore {
         }
 
         let target_dir = self.version_dir(&app.id, &version.version);
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir)?;
+        let stage_dir = self.apps_dir().join(&app.id).join(format!(
+            ".{}.staging-{}",
+            version.version,
+            std::process::id()
+        ));
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
         }
-        fs::create_dir_all(&target_dir)?;
+        fs::create_dir_all(&stage_dir)?;
 
-        extract_artifact(&archive_path, &target_dir, &artifact.kind, &artifact.entry)?;
+        if let Err(err) = extract_artifact(&archive_path, &stage_dir, &artifact.kind, &artifact.entry) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = fs::remove_file(&archive_path);
+            return Err(err);
+        }
         let _ = fs::remove_file(&archive_path);
 
         let mut state = self.load_state()?;
         if let Some(prev) = state.apps.get(&app.id) {
             let prev_dir = self.version_dir(&app.id, &prev.current_version);
-            copy_preserved_files(&prev_dir, &target_dir, &app.preserve_files)?;
+            if let Err(err) = copy_preserved_files(&prev_dir, &stage_dir, &app.preserve_files) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(err);
+            }
+        }
+
+        // Atomic swap into target_dir with .bak rollback on failure
+        if target_dir.exists() {
+            let bak_dir = self.apps_dir().join(&app.id).join(format!(
+                ".{}.bak-{}",
+                version.version,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&bak_dir);
+            if let Err(err) = fs::rename(&target_dir, &bak_dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(err.into());
+            }
+            if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+                let _ = fs::rename(&bak_dir, &target_dir);
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(err.into());
+            }
+            let _ = fs::remove_dir_all(&bak_dir);
+        } else if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err.into());
         }
 
         let entry = state
@@ -1411,12 +1556,18 @@ impl LauncherCore {
                 current_version: version.version.clone(),
                 installed_versions: Vec::new(),
                 entry: artifact.entry.clone(),
+                version_entries: BTreeMap::new(),
                 launch_args: String::new(),
                 pid: None,
+                pid_start_time: None,
+                pid_exe: None,
             });
 
         entry.current_version = version.version.clone();
         entry.entry = artifact.entry.clone();
+        entry
+            .version_entries
+            .insert(version.version.clone(), artifact.entry.clone());
         if !entry.installed_versions.contains(&version.version) {
             entry.installed_versions.push(version.version.clone());
         }
@@ -1433,8 +1584,8 @@ impl LauncherCore {
             .get_mut(app_id)
             .ok_or_else(|| ArtelError::NotInstalled(app_id.to_string()))?;
 
-        if let Some(pid) = installed.pid {
-            if Self::is_pid_running(pid) {
+        if Self::is_installed_app_running(installed) {
+            if let Some(pid) = installed.pid {
                 return Ok(pid);
             }
         }
@@ -1459,7 +1610,10 @@ impl LauncherCore {
 
         let child = cmd.spawn()?;
         let pid = child.id();
+        let (start_time, exe_name) = Self::process_identity(pid);
         installed.pid = Some(pid);
+        installed.pid_start_time = start_time;
+        installed.pid_exe = exe_name;
         self.save_state(&state)?;
         Ok(pid)
     }
@@ -1475,6 +1629,14 @@ impl LauncherCore {
         let Some(pid) = installed.pid else {
             return Ok(false);
         };
+
+        if !Self::is_installed_app_running(installed) {
+            installed.pid = None;
+            installed.pid_start_time = None;
+            installed.pid_exe = None;
+            self.save_state(&state)?;
+            return Ok(false);
+        }
 
         let mut sys = System::new();
         let target = Pid::from_u32(pid);
@@ -1504,8 +1666,10 @@ impl LauncherCore {
 
             let deadline = std::time::Instant::now() + timeout;
             while std::time::Instant::now() < deadline {
-                if !Self::is_pid_running(pid) {
+                if !Self::is_installed_app_running(installed) {
                     installed.pid = None;
+                    installed.pid_start_time = None;
+                    installed.pid_exe = None;
                     self.save_state(&state)?;
                     return Ok(true);
                 }
@@ -1520,13 +1684,15 @@ impl LauncherCore {
                     .creation_flags(0x08000000)
                     .status();
             }
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), false);
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target]), true);
             if let Some(still_alive) = sys.process(target) {
                 let _ = still_alive.kill();
             }
         }
 
         installed.pid = None;
+        installed.pid_start_time = None;
+        installed.pid_exe = None;
         self.save_state(&state)?;
         Ok(true)
     }
@@ -1548,8 +1714,8 @@ impl LauncherCore {
         }
         let mut state = self.load_state()?;
         if let Some(installed) = state.apps.get(app_id) {
-            if let Some(pid) = installed.pid {
-                if Self::is_pid_running(pid) {
+            if Self::is_installed_app_running(installed) {
+                if let Some(pid) = installed.pid {
                     return Err(ArtelError::AppRunning(app_id.to_string(), pid));
                 }
             }
@@ -1593,8 +1759,8 @@ impl LauncherCore {
             .apps
             .get_mut(app_id)
             .ok_or_else(|| ArtelError::NotInstalled(app_id.to_string()))?;
-        if let Some(pid) = installed.pid {
-            if Self::is_pid_running(pid) {
+        if Self::is_installed_app_running(installed) {
+            if let Some(pid) = installed.pid {
                 return Err(ArtelError::AppRunning(app_id.to_string(), pid));
             }
         }
@@ -1607,6 +1773,9 @@ impl LauncherCore {
             ));
         }
         installed.current_version = version.to_string();
+        if let Some(ver_entry) = installed.version_entries.get(version) {
+            installed.entry = ver_entry.clone();
+        }
         let out = installed.clone();
         self.save_state(&state)?;
         Ok(out)
@@ -1643,6 +1812,7 @@ impl LauncherCore {
             }
         }
         installed.installed_versions.retain(|v| v != version);
+        installed.version_entries.remove(version);
         let out = installed.clone();
         self.save_state(&state)?;
         Ok(out)
