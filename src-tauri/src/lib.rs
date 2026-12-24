@@ -1,7 +1,7 @@
 use artel_core::{
     default_apps_dir, default_data_dir, AppEntry, InstalledApp, LauncherConfig, LauncherCore,
     LauncherState, MirrorReport, Registry, StorageInfo, DEFAULT_LAUNCHER_UPDATE_URL,
-    DEFAULT_REGISTRY_URL,
+    DEFAULT_REGISTRY_URL, FALLBACK_REGISTRY_URL,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -50,7 +50,7 @@ fn resolve_local_mirror_dir(registry_source: &str) -> Option<PathBuf> {
 
 fn resolve_updater_endpoint(registry_source: &str) -> String {
     let trimmed = registry_source.trim();
-    if trimmed == DEFAULT_REGISTRY_URL || trimmed.is_empty() {
+    if trimmed == DEFAULT_REGISTRY_URL || trimmed == FALLBACK_REGISTRY_URL || trimmed.is_empty() {
         return DEFAULT_LAUNCHER_UPDATE_URL.to_string();
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -878,6 +878,10 @@ mod tests {
         assert!(ep.ends_with(r"launcher\latest.json") || ep.ends_with("launcher/latest.json"));
         assert!(!ep.contains("github.com"));
         assert!(resolve_local_mirror_dir(DEFAULT_REGISTRY_URL).is_none());
+        assert_eq!(
+            resolve_updater_endpoint(FALLBACK_REGISTRY_URL),
+            DEFAULT_LAUNCHER_UPDATE_URL
+        );
     }
 
     #[test]
