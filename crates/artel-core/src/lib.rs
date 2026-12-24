@@ -557,6 +557,11 @@ impl LauncherCore {
                 )));
             }
         }
+        let is_html_resp = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
         let bytes = resp.bytes().await?.to_vec();
         if bytes.len() > MAX_REGISTRY_BYTES {
             return Err(ArtelError::InvalidRegistry(format!(
@@ -564,13 +569,29 @@ impl LauncherCore {
                 bytes.len()
             )));
         }
+        if is_html_resp || bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') {
+            return Err(ArtelError::InvalidRegistry(
+                "received HTML instead of registry JSON (possible proxy/firewall block)".to_string(),
+            ));
+        }
 
         let mut sig_opt = None;
         if let Some(pk) = pubkey {
             let sig_url = format!("{url}.sig");
             if let Ok(sig_resp) = self.http.get(&sig_url).send().await {
                 if sig_resp.status().is_success() {
+                    let sig_is_html = sig_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
                     if let Ok(sig_text) = sig_resp.text().await {
+                        if sig_is_html || sig_text.trim_start().starts_with('<') {
+                            return Err(ArtelError::InvalidRegistry(
+                                "received HTML instead of signature (possible proxy/firewall block)"
+                                    .to_string(),
+                            ));
+                        }
                         verify_registry_signature(&bytes, &sig_text, pk)?;
                         sig_opt = Some(sig_text);
                     }
