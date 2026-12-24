@@ -961,17 +961,22 @@ function render() {
         updBtn.disabled = isBusy;
         actions.appendChild(updBtn);
         if (isBusy) {
-          const cBtn = button(t("cancel"), "btn btn-danger", async () => {
+          const isCancelling = cancellingInstalls.has(app.id);
+          const cBtn = button(isCancelling ? t("cancelling") : t("cancel"), "btn btn-danger", async () => {
+            cancellingInstalls.add(app.id);
+            updateAllCancelled = true;
             cBtn.disabled = true;
             cBtn.textContent = t("cancelling");
             try {
               await invoke("cancel_install_app", { appId: app.id });
             } catch (err) {
+              cancellingInstalls.delete(app.id);
               setStatus(`Error: ${err}`, true);
               cBtn.disabled = false;
               cBtn.textContent = t("cancel");
             }
           });
+          cBtn.disabled = isCancelling;
           actions.appendChild(cBtn);
         }
       }

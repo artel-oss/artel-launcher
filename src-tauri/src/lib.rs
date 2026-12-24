@@ -598,7 +598,10 @@ async fn install_app(
     app: AppEntry,
     version: String,
 ) -> Result<InstalledApp, String> {
-    artel_core::validate_app_entry(&app).map_err(|e| e.to_string())?;
+    let cfg = app_state.core.load_config().unwrap_or_default();
+    let mirror_dir = resolve_local_mirror_dir(&cfg.registry_source);
+    artel_core::validate_app_entry_with_mirror(&app, mirror_dir.as_deref())
+        .map_err(|e| e.to_string())?;
     if !artel_core::is_safe_version(&version) {
         return Err(format!("unsafe version '{version}'"));
     }
@@ -688,7 +691,7 @@ fn launch_app(
         if let Ok(parsed) = url::Url::parse(url.trim()) {
             let is_loopback = matches!(
                 parsed.host_str(),
-                Some("127.0.0.1") | Some("localhost") | Some("::1")
+                Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
             );
             if (parsed.scheme() == "http" || parsed.scheme() == "https") && is_loopback {
                 if let Some(port) = parsed.port_or_known_default() {
