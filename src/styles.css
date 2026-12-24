@@ -192,6 +192,18 @@ body {
   border-bottom: 1px solid var(--border);
   background: var(--bg);
 }
+.modal-error {
+  margin: 10px 18px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--danger);
+  background: rgba(229, 83, 83, 0.12);
+  color: #ffb3b3;
+  font-size: 12.5px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.modal-error[hidden] { display: none; }
 .modal-body {
   padding: 18px;
   font-size: 14px;
