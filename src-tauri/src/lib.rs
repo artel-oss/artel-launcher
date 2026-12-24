@@ -665,6 +665,25 @@ fn clear_staging_cache(app_state: State<'_, AppState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
+fn open_app_dir(app_state: State<'_, AppState>, app_id: String) -> Result<(), String> {
+    let state = app_state.core.load_state().map_err(|e| e.to_string())?;
+    let target = if let Some(inst) = state.apps.get(&app_id) {
+        let ver_dir = app_state.core.version_dir(&app_id, &inst.current_version);
+        if ver_dir.exists() {
+            ver_dir
+        } else {
+            app_state.core.apps_dir().join(&app_id)
+        }
+    } else {
+        app_state.core.apps_dir().join(&app_id)
+    };
+    if !target.exists() {
+        return Err(format!("App folder does not exist: {}", target.display()));
+    }
+    open_path(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn open_logs_dir(app_state: State<'_, AppState>) -> Result<(), String> {
     let dir = app_state.core.logs_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -817,6 +836,7 @@ pub fn run() {
             get_storage_info,
             clear_staging_cache,
             open_path,
+            open_app_dir,
             open_logs_dir,
             get_launcher_info,
             check_launcher_update,

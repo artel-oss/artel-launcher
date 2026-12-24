@@ -52,6 +52,7 @@ const I18N = {
     launchOptions: "Launch options",
     saveOptions: "Save options",
     uninstall: "Uninstall",
+    openAppFolder: "Open folder",
     activePill: "Active",
     useVersion: "Use",
     removeVersion: "Remove",
@@ -110,6 +111,7 @@ const I18N = {
     launchOptions: "Параметры запуска",
     saveOptions: "Сохранить параметры",
     uninstall: "Удалить",
+    openAppFolder: "Открыть папку",
     activePill: "Активна",
     useVersion: "Выбрать",
     removeVersion: "Удалить",
@@ -961,7 +963,10 @@ function openDetails(app, inst, activeTab = "overview") {
               <div class="kv-row">
                 <span class="kv-key">Choose version</span>
                 <select id="verSelect">
-                  ${app.versions.map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`).join("")}
+                  ${app.versions
+                    .filter((v) => (v.artifacts || []).length > 0)
+                    .map((v) => `<option value="${escapeHtml(v.version)}" ${v.version === selectedVer ? "selected" : ""}>${escapeHtml(v.version)}</option>`)
+                    .join("")}
                 </select>
               </div>
               ${app.health_url ? `<div class="kv-row"><span class="kv-key">Web UI</span><span class="kv-val">${escapeHtml(app.health_url)}</span></div>` : ""}
@@ -1026,9 +1031,16 @@ function openDetails(app, inst, activeTab = "overview") {
         </label>
         <div class="actions">
           <button id="saveArgsBtn" class="btn btn-primary">${escapeHtml(t("saveOptions"))}</button>
+          <button id="openAppDirBtn" class="btn">${escapeHtml(t("openAppFolder"))}</button>
           <button id="uninstallBtn" class="btn btn-danger">${escapeHtml(t("uninstall"))}</button>
         </div>
       `;
+      const openAppDirBtn = body.querySelector("#openAppDirBtn");
+      if (openAppDirBtn) {
+        openAppDirBtn.onclick = () => {
+          invoke("open_app_dir", { appId: app.id }).catch((err) => setStatus(`Error: ${err}`, true));
+        };
+      }
       body.querySelectorAll("[data-switch-ver]").forEach((btn) => {
         btn.onclick = async () => {
           const version = btn.dataset.switchVer;
