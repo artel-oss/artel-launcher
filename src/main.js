@@ -460,10 +460,15 @@ async function openSettings(activeTab = "sources") {
           const pf = document.getElementById("mirrorProgressFill");
           if (pf) pf.style.width = "100%";
           const launcherNote = rep.launcher_exported ? " + launcher/latest.json" : "";
-          const msg = `Done: ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote} -> ${rep.manifest_path}`;
+          const failedList = Array.isArray(rep.failed) ? rep.failed : [];
+          const failNote = failedList.length ? `, ${failedList.length} failed` : "";
+          const msg = `Done: ${rep.apps_exported} apps (${rep.artifacts_exported} artifacts)${launcherNote}${failNote} -> ${rep.manifest_path}`;
           const ms = document.getElementById("mirrorStatus");
           if (ms) ms.textContent = msg;
           setStatus(msg);
+          if (failedList.length && modalEl.open) {
+            setModalError(`Skipped failed artifacts (${failedList.length}): ${failedList.slice(0, 3).join("; ")}`);
+          }
         } catch (err) {
           const ms = document.getElementById("mirrorStatus");
           if (ms) ms.textContent = `Error: ${err}`;
