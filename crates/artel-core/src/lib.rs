@@ -429,6 +429,8 @@ pub struct InstalledApp {
     pub pid_start_time: Option<u64>,
     #[serde(default)]
     pub pid_exe: Option<String>,
+    #[serde(default)]
+    pub custom_dir: Option<String>,
 }
 
 pub fn legacy_data_dir() -> PathBuf {
@@ -1883,7 +1885,7 @@ impl LauncherCore {
 
         let mut state = self.load_state()?;
         if let Some(prev) = state.apps.get(&app.id) {
-            let prev_dir = self.version_dir(&app.id, &prev.current_version);
+            let prev_dir = self.effective_app_dir(prev);
             if let Err(err) = copy_preserved_files(&prev_dir, &stage_dir, &app.preserve_files) {
                 let _ = fs::remove_dir_all(&stage_dir);
                 return Err(err);
@@ -1926,10 +1928,12 @@ impl LauncherCore {
                 pid: None,
                 pid_start_time: None,
                 pid_exe: None,
+                custom_dir: None,
             });
 
         entry.current_version = version.version.clone();
         entry.entry = artifact.entry.clone();
+        entry.custom_dir = None;
         entry
             .version_entries
             .insert(version.version.clone(), artifact.entry.clone());
@@ -1940,6 +1944,130 @@ impl LauncherCore {
         let result = entry.clone();
         self.save_state(&state)?;
         Ok(result)
+    }
+
+    pub fn effective_app_dir(&self, installed: &InstalledApp) -> PathBuf {
+        if let Some(custom) = installed.custom_dir.as_deref().filter(|s| !s.is_empty()) {
+            PathBuf::from(custom)
+        } else {
+            self.version_dir(&installed.id, &installed.current_version)
+        }
+    }
+
+    /// Links a manually installed app (file path to exe/jar, or directory containing it)
+    /// so the launcher can start, stop, open UI, and migrate `preserve_files` on update.
+    pub fn link_existing_app(
+        &self,
+        app_id: &str,
+        raw_path: &str,
+        version_hint: Option<&str>,
+        entry_hint: Option<&str>,
+    ) -> Result<InstalledApp> {
+        if !is_safe_id(app_id) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe app id '{app_id}'"
+            )));
+        }
+        let cleaned = raw_path.trim().trim_matches('"').trim();
+        if cleaned.is_empty() {
+            return Err(ArtelError::InvalidRegistry(
+                "Path is required".to_string(),
+            ));
+        }
+        let input = PathBuf::from(cleaned);
+        let meta = fs::symlink_metadata(&input).map_err(|e| {
+            ArtelError::InvalidRegistry(format!("Path not accessible '{cleaned}': {e}"))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(ArtelError::InvalidRegistry(
+                "Symlinks are not allowed when linking an existing app".to_string(),
+            ));
+        }
+        let (dir_path, rel_entry) = if meta.is_file() {
+            let parent = input
+                .parent()
+                .ok_or_else(|| ArtelError::InvalidRegistry("Invalid file path".to_string()))?;
+            let fname = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| ArtelError::InvalidRegistry("Invalid file name".to_string()))?;
+            let ext = input
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            #[cfg(windows)]
+            if !matches!(ext.as_str(), "exe" | "jar" | "bat" | "cmd") {
+                return Err(ArtelError::InvalidRegistry(format!(
+                    "Expected .exe or .jar file, got '{fname}'"
+                )));
+            }
+            #[cfg(not(windows))]
+            let _ = ext;
+            (fs::canonicalize(parent)?, fname.to_string())
+        } else if meta.is_dir() {
+            let canon_dir = fs::canonicalize(&input)?;
+            let mut found = None;
+            if let Some(hint) = entry_hint.filter(|h| is_safe_rel_path(h)) {
+                let candidate = canon_dir.join(hint);
+                if candidate.is_file() {
+                    found = Some(hint.to_string());
+                } else if let Some(base) = Path::new(hint).file_name().and_then(|n| n.to_str()) {
+                    if canon_dir.join(base).is_file() {
+                        found = Some(base.to_string());
+                    }
+                }
+            }
+            let rel = found.ok_or_else(|| {
+                ArtelError::InvalidRegistry(
+                    "Could not find executable inside folder; select the .exe or .jar file directly"
+                        .to_string(),
+                )
+            })?;
+            (canon_dir, rel)
+        } else {
+            return Err(ArtelError::InvalidRegistry(
+                "Path must be a file or directory".to_string(),
+            ));
+        };
+
+        if !is_safe_rel_path(&rel_entry) {
+            return Err(ArtelError::InvalidRegistry(format!(
+                "unsafe entry '{rel_entry}'"
+            )));
+        }
+
+        let ver = version_hint
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && is_safe_version(v))
+            .map(String::from)
+            .or_else(|| infer_version_from_text(&rel_entry))
+            .or_else(|| {
+                dir_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(infer_version_from_text)
+            })
+            .unwrap_or_else(|| "manual".to_string());
+
+        let mut state = self.load_state()?;
+        let mut version_entries = BTreeMap::new();
+        version_entries.insert(ver.clone(), rel_entry.clone());
+        let installed = InstalledApp {
+            id: app_id.to_string(),
+            current_version: ver.clone(),
+            installed_versions: vec![ver],
+            entry: rel_entry,
+            version_entries,
+            launch_args: String::new(),
+            pid: None,
+            pid_start_time: None,
+            pid_exe: None,
+            custom_dir: Some(dir_path.to_string_lossy().to_string()),
+        };
+        state.apps.insert(app_id.to_string(), installed.clone());
+        self.save_state(&state)?;
+        Ok(installed)
     }
 
     pub fn launch_app(&self, app_id: &str, default_args: &[String]) -> Result<u32> {
@@ -1960,7 +2088,7 @@ impl LauncherCore {
                 "unsafe state entry/version for '{app_id}'"
             )));
         }
-        let dir = self.version_dir(app_id, &installed.current_version);
+        let dir = self.effective_app_dir(installed);
         let exe = dir.join(&installed.entry);
 
         let mut cmd = if exe.extension().and_then(|e| e.to_str()) == Some("jar") {
@@ -2091,30 +2219,36 @@ impl LauncherCore {
             }
         }
 
-        let dir = self.apps_dir().join(app_id);
-        if dir.exists() {
-            let mut last_err = None;
-            for _ in 0..8 {
-                match fs::remove_dir_all(&dir) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        std::thread::sleep(Duration::from_millis(300));
+        let is_linked = state
+            .apps
+            .get(app_id)
+            .is_some_and(|inst| inst.custom_dir.is_some());
+        if !is_linked {
+            let dir = self.apps_dir().join(app_id);
+            if dir.exists() {
+                let mut last_err = None;
+                for _ in 0..8 {
+                    match fs::remove_dir_all(&dir) {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
                     }
                 }
+                if let Some(err) = last_err {
+                    return Err(err.into());
+                }
             }
-            if let Some(err) = last_err {
-                return Err(err.into());
-            }
-        }
-        if remove_user_data {
-            let display = app_name.unwrap_or(app_id);
-            for data_dir in app_user_data_dirs(app_id, display) {
-                if data_dir.exists() {
-                    let _ = fs::remove_dir_all(&data_dir);
+            if remove_user_data {
+                let display = app_name.unwrap_or(app_id);
+                for data_dir in app_user_data_dirs(app_id, display) {
+                    if data_dir.exists() {
+                        let _ = fs::remove_dir_all(&data_dir);
+                    }
                 }
             }
         }
@@ -2153,6 +2287,7 @@ impl LauncherCore {
             ));
         }
         installed.current_version = version.to_string();
+        installed.custom_dir = None;
         if let Some(ver_entry) = installed.version_entries.get(version) {
             installed.entry = ver_entry.clone();
         }
@@ -2642,6 +2777,28 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+fn infer_version_from_text(text: &str) -> Option<String> {
+    let mut cleaned = text.trim();
+    for ext in [".jar", ".exe", ".bat", ".cmd", ".zip", ".tar.gz"] {
+        if let Some(s) = cleaned.strip_suffix(ext) {
+            cleaned = s;
+            break;
+        }
+    }
+    let mut best: Option<String> = None;
+    for token in cleaned.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        let trimmed = token.trim_start_matches('v').trim_matches('.');
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.len() >= 2
+            && parts.iter().take(2).all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            && is_safe_version(trimmed)
+        {
+            best = Some(trimmed.to_string());
+        }
+    }
+    best
 }
 
 fn artifact_filename(url: &str, app_id: &str, version: &str, kind: &ArtifactType) -> String {

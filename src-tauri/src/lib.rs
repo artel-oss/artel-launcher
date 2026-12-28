@@ -881,13 +881,61 @@ fn clear_staging_cache(app_state: State<'_, AppState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
+fn link_existing_app(
+    app_state: State<'_, AppState>,
+    app_id: String,
+    path: String,
+    version: Option<String>,
+) -> Result<InstalledApp, String> {
+    if !artel_core::is_safe_id(&app_id) {
+        return Err(format!("unsafe app id '{app_id}'"));
+    }
+    let entry_hint = if let Ok(reg_guard) = app_state.loaded_registry.lock() {
+        reg_guard.as_ref().and_then(|r| {
+            r.apps.iter().find(|a| a.id == app_id).and_then(|a| {
+                a.versions
+                    .iter()
+                    .flat_map(|v| v.artifacts.iter())
+                    .find(|ar| {
+                        (ar.os == artel_core::current_os() && ar.arch == artel_core::current_arch())
+                            || (ar.os == "any" && ar.arch == "any")
+                    })
+                    .map(|ar| ar.entry.clone())
+            })
+        })
+    } else {
+        None
+    };
+    let _state_guard = app_state
+        .state_lock
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    let linked = app_state
+        .core
+        .link_existing_app(&app_id, &path, version.as_deref(), entry_hint.as_deref())
+        .map_err(|e| e.to_string())?;
+    app_state.core.log_event(
+        "INFO",
+        &format!(
+            "link_existing_app: {} -> {} ({})",
+            app_id,
+            linked.custom_dir.as_deref().unwrap_or(""),
+            linked.current_version
+        ),
+    );
+    Ok(linked)
+}
+
+#[tauri::command]
 fn open_app_dir(app_state: State<'_, AppState>, app_id: String) -> Result<(), String> {
     if !artel_core::is_safe_id(&app_id) {
         return Err(format!("unsafe app id '{app_id}'"));
     }
     let state = app_state.core.load_state().map_err(|e| e.to_string())?;
     let target = if let Some(inst) = state.apps.get(&app_id) {
-        if artel_core::is_safe_version(&inst.current_version) {
+        if let Some(custom) = inst.custom_dir.as_deref().filter(|s| !s.is_empty()) {
+            PathBuf::from(custom)
+        } else if artel_core::is_safe_version(&inst.current_version) {
             let ver_dir = app_state.core.version_dir(&app_id, &inst.current_version);
             if ver_dir.exists() {
                 ver_dir
@@ -1093,6 +1141,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             load_dashboard,
+            link_existing_app,
             get_config,
             set_registry_source,
             set_locale,
