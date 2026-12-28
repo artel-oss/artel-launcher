@@ -59,6 +59,14 @@ const I18N = {
     launchOptions: "Launch options",
     saveOptions: "Save options",
     uninstall: "Uninstall",
+    unlink: "Unlink",
+    linkedFolder: "Linked folder",
+    linkExistingTitle: "Already installed manually?",
+    linkExistingHint: "Path to the .exe, .jar, or folder to control it without re-downloading. Unlinking will not delete your folder; updating installs into Artel Apps and preserves config files.",
+    linkPathPlaceholder: "D:\\Tools\\VodianoyBase\\VodianoyBase.exe",
+    linkVersionPlaceholder: "Version (optional, auto-detected)",
+    linkBtn: "Link existing",
+    confirmUnlink: "Unlink {app} from Artel Launcher? Files on disk will NOT be deleted.",
     purgeUserData: "Also remove settings, logs & cache",
     confirmUninstall: "Uninstall {app}?",
     confirmUninstallPurge: "Uninstall {app} and permanently delete its settings, logs & cache?",
@@ -128,6 +136,14 @@ const I18N = {
     launchOptions: "Параметры запуска",
     saveOptions: "Сохранить параметры",
     uninstall: "Удалить",
+    unlink: "Отвязать",
+    linkedFolder: "Привязанная папка",
+    linkExistingTitle: "Уже установлено вручную?",
+    linkExistingHint: "Укажите путь к .exe, .jar или папке, чтобы управлять приложением без перекачивания. Отвязка не удалит папку; обновление установится в Artel Apps с переносом конфигов.",
+    linkPathPlaceholder: "D:\\Tools\\VodianoyBase\\VodianoyBase.exe",
+    linkVersionPlaceholder: "Версия (необязательно, определится сама)",
+    linkBtn: "Привязать",
+    confirmUnlink: "Отвязать {app} от Artel Launcher? Файлы на диске НЕ будут удалены.",
     purgeUserData: "Также удалить настройки, логи и кэш",
     confirmUninstall: "Удалить {app}?",
     confirmUninstallPurge: "Удалить {app} вместе с настройками, логами и кэшем?",
@@ -1203,6 +1219,19 @@ function openDetails(app, inst, activeTab = "overview") {
               </div>
               ${app.health_url ? `<div class="kv-row"><span class="kv-key">Web UI</span><span class="kv-val">${escapeHtml(app.health_url)}</span></div>` : ""}
             </div>
+            ${
+              !inst
+                ? `
+              <div class="kv-table" style="margin-top:12px">
+                <div class="section-title" style="margin:0">${escapeHtml(t("linkExistingTitle"))}</div>
+                <p class="hint">${escapeHtml(t("linkExistingHint"))}</p>
+                <input id="linkPathInput" placeholder="${escapeHtml(t("linkPathPlaceholder"))}" />
+                <input id="linkVerInput" placeholder="${escapeHtml(t("linkVersionPlaceholder"))}" />
+                <button id="linkExistingBtn" class="btn btn-sm" style="margin-top:4px">${escapeHtml(t("linkBtn"))}</button>
+              </div>
+            `
+                : ""
+            }
           </div>
         </div>
         ${featuresHtml}
@@ -1212,6 +1241,28 @@ function openDetails(app, inst, activeTab = "overview") {
         verSelect.onchange = (e) => {
           selectedVer = e.target.value;
           draw();
+        };
+      }
+      const linkBtn = body.querySelector("#linkExistingBtn");
+      if (linkBtn) {
+        linkBtn.onclick = async () => {
+          const p = (body.querySelector("#linkPathInput")?.value || "").trim();
+          const v = (body.querySelector("#linkVerInput")?.value || "").trim();
+          if (!p) {
+            setModalError(t("linkExistingHint"));
+            return;
+          }
+          await runAction(`Linking ${app.name}...`, linkBtn, async () => {
+            await invoke("link_existing_app", {
+              appId: app.id,
+              path: p,
+              version: v || null,
+            });
+            await loadDashboard();
+            if (reqId === modalRenderId && modalEl.open) {
+              openDetails(app, dashboard?.state?.apps?.[app.id] || null, "manage");
+            }
+          });
         };
       }
     } else if (activeTab === "gallery" && screenshots.length) {
@@ -1294,21 +1345,29 @@ function openDetails(app, inst, activeTab = "overview") {
           `;
         })
         .join("");
+      const isLinked = Boolean(inst.custom_dir);
       body.innerHTML = `
         <h3 class="section-title" style="margin-top:0">${escapeHtml(t("installedVersions"))}</h3>
-        <div class="kv-table" style="margin-bottom:14px">${verRows}</div>
+        <div class="kv-table" style="margin-bottom:14px">
+          ${verRows}
+          ${isLinked ? `<div class="kv-row"><span class="kv-key">${escapeHtml(t("linkedFolder"))}</span><span class="kv-val" style="font-size:12px;word-break:break-all">${escapeHtml(inst.custom_dir)}</span></div>` : ""}
+        </div>
         <label>
           <span class="section-title">${escapeHtml(t("launchOptions"))}</span>
           <input id="argsInput" value="${escapeHtml(inst.launch_args || "")}" placeholder='--flag "value"' />
         </label>
-        <label class="check-row" style="margin-top:8px">
-          <input id="purgeDataChk" type="checkbox" />
-          <span>${escapeHtml(t("purgeUserData"))}</span>
-        </label>
+        ${
+          isLinked
+            ? ""
+            : `<label class="check-row" style="margin-top:8px">
+                <input id="purgeDataChk" type="checkbox" />
+                <span>${escapeHtml(t("purgeUserData"))}</span>
+              </label>`
+        }
         <div class="actions">
           <button id="saveArgsBtn" class="btn btn-primary">${escapeHtml(t("saveOptions"))}</button>
           <button id="openAppDirBtn" class="btn">${escapeHtml(t("openAppFolder"))}</button>
-          <button id="uninstallBtn" class="btn btn-danger">${escapeHtml(t("uninstall"))}</button>
+          <button id="uninstallBtn" class="btn btn-danger">${escapeHtml(isLinked ? t("unlink") : t("uninstall"))}</button>
         </div>
       `;
       const setManageLocked = (locked) => {
@@ -1384,18 +1443,20 @@ function openDetails(app, inst, activeTab = "overview") {
         if (manageBusy) return;
         const purge = Boolean(purgeDataChk?.checked);
         const safeName = String(app.name || app.id).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 80);
-        const msg = (purge ? t("confirmUninstallPurge") : t("confirmUninstall")).replace(
-          "{app}",
-          safeName
-        );
+        const tpl = isLinked
+          ? t("confirmUnlink")
+          : purge
+            ? t("confirmUninstallPurge")
+            : t("confirmUninstall");
+        const msg = tpl.replace("{app}", safeName);
         if (!window.confirm(msg)) return;
         setManageLocked(true);
         try {
-          await runAction(`Uninstalling ${app.name}...`, null, async () => {
+          await runAction(`${isLinked ? "Unlinking" : "Uninstalling"} ${app.name}...`, null, async () => {
             await invoke("uninstall_app", {
               appId: app.id,
               appName: app.name,
-              removeUserData: purge,
+              removeUserData: isLinked ? false : purge,
             });
             if (reqId === modalRenderId && modalEl.open) modalEl.close();
             await loadDashboard();

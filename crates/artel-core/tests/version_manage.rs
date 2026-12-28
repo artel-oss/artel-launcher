@@ -30,6 +30,7 @@ fn switch_and_remove_old_versions() {
             pid: None,
             pid_start_time: None,
             pid_exe: None,
+            custom_dir: None,
         },
     );
     core.save_state(&state).unwrap();
@@ -48,6 +49,48 @@ fn switch_and_remove_old_versions() {
     assert!(!cleaned.version_entries.contains_key("2.0.0"));
     assert!(!v2.exists());
     assert!(v1.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn link_existing_app_infers_version_and_unlink_preserves_files() {
+    let root = std::env::temp_dir().join(format!("artel-link-app-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let data_dir = root.join("data");
+    let apps_dir = root.join("apps");
+    let manual_dir = root.join("manual").join("VodianoyBase");
+    fs::create_dir_all(&manual_dir).unwrap();
+    let jar = manual_dir.join("vodianoy-base-1.10.7.jar");
+    fs::write(&jar, b"PK-TEST").unwrap();
+
+    let core = LauncherCore::new_with_apps_dir(data_dir, apps_dir);
+    let linked = core
+        .link_existing_app("vodianoy-base", &jar.to_string_lossy(), None, None)
+        .unwrap();
+    assert_eq!(linked.current_version, "1.10.7");
+    assert_eq!(linked.entry, "vodianoy-base-1.10.7.jar");
+    assert!(linked.custom_dir.is_some());
+
+    // Unlinking must NEVER delete the user's manual folder or jar
+    core.uninstall_app_with_options("vodianoy-base", Some("Artel VodianoyBase"), true)
+        .unwrap();
+    assert!(jar.exists());
+    assert!(core.load_state().unwrap().apps.is_empty());
+
+    // Linking by folder with entry_hint works too
+    let exe = manual_dir.join("VodianoyBase.exe");
+    fs::write(&exe, b"MZ-TEST").unwrap();
+    let linked_dir = core
+        .link_existing_app(
+            "vodianoy-base",
+            &manual_dir.to_string_lossy(),
+            Some("1.10.8"),
+            Some("VodianoyBase/VodianoyBase.exe"),
+        )
+        .unwrap();
+    assert_eq!(linked_dir.current_version, "1.10.8");
+    assert_eq!(linked_dir.entry, "VodianoyBase.exe");
 
     let _ = fs::remove_dir_all(&root);
 }
